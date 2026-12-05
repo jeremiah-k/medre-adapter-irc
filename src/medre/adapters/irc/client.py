@@ -26,13 +26,12 @@ from datetime import datetime
 from typing import Any
 
 import pydle
+from medre.core.contracts import AdapterPermanentError, AdapterSendError
 from pydle import protocol as pydle_protocol
 from pydle.connection import Connection
 from pydle.features import rfc1459
 from pydle.features.ircv3 import cap as _cap
 from pydle.features.ircv3.sasl import EMPTY_MESSAGE, RESPONSE_LIMIT
-
-from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
 from .config import IrcConfig, channel_key
 from .protocols import InboundLine, OutboundLine
@@ -49,8 +48,12 @@ IRC_LINE_BYTES = 512
 CLIENT_ONLY_TAG = "+medre"
 
 _SASL_WORDING = "IRC SASL authentication failed; check sasl_username and sasl_password"
-_NO_SASL_WORDING = "IRC server does not offer SASL; refusing to connect without authentication"
-_TLS_WORDING = "IRC TLS certificate verification failed; check the server certificate or CA bundle"
+_NO_SASL_WORDING = (
+    "IRC server does not offer SASL; refusing to connect without authentication"
+)
+_TLS_WORDING = (
+    "IRC TLS certificate verification failed; check the server certificate or CA bundle"
+)
 _NICK_WORDING = "IRC nickname in use and no fallback nickname was accepted"
 
 # Teardown graces. The session bounds close() from outside; these bound how
@@ -90,7 +93,11 @@ def _tag_str(value: object) -> str | None:
 
 def _is_action(text: str) -> bool:
     """Whether a PRIVMSG body is a CTCP ``ACTION`` (``/me``) payload."""
-    return text.startswith("\x01") and text.endswith("\x01") and text[1:-1].upper().startswith("ACTION ")
+    return (
+        text.startswith("\x01")
+        and text.endswith("\x01")
+        and text[1:-1].upper().startswith("ACTION ")
+    )
 
 
 def _sanitise_body(text: str) -> str:
@@ -125,7 +132,12 @@ class _PendingEcho:
 class _MedreConnection(Connection):
     """pydle connection with an injectable TLS context factory (tests only)."""
 
-    def __init__(self, *args: object, context_factory: Callable[[], ssl.SSLContext] | None = None, **kwargs: object) -> None:
+    def __init__(
+        self,
+        *args: object,
+        context_factory: Callable[[], ssl.SSLContext] | None = None,
+        **kwargs: object,
+    ) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self._context_factory = context_factory
 
@@ -369,7 +381,11 @@ class IrcClient:
         }
         if config.sasl_mechanism == "EXTERNAL":
             kwargs["sasl_mechanism"] = "EXTERNAL"
-        elif config.sasl_mechanism == "PLAIN" and config.sasl_username and config.sasl_password:
+        elif (
+            config.sasl_mechanism == "PLAIN"
+            and config.sasl_username
+            and config.sasl_password
+        ):
             kwargs["sasl_mechanism"] = "PLAIN"
             kwargs["sasl_username"] = config.sasl_username
             kwargs["sasl_password"] = config.sasl_password
@@ -517,9 +533,7 @@ class IrcClient:
             raise AdapterPermanentError(
                 "IRC message text must not be empty after sanitisation"
             )
-        wire = (
-            f"@{CLIENT_ONLY_TAG}=1 PRIVMSG {line.target} :{text}"
-        ).encode("utf-8")
+        wire = (f"@{CLIENT_ONLY_TAG}=1 PRIVMSG {line.target} :{text}").encode("utf-8")
         if len(wire) + 2 > IRC_LINE_BYTES:
             raise AdapterPermanentError(
                 "IRC line exceeds the 512-byte wire budget; refusing to split"
@@ -639,7 +653,9 @@ class IrcClient:
 
     def _on_nick_exhausted(self) -> None:
         self._cancel_sasl_deadline()
-        self._spawn(self._fail_open(AdapterPermanentError(_NICK_WORDING), log=_NICK_WORDING))
+        self._spawn(
+            self._fail_open(AdapterPermanentError(_NICK_WORDING), log=_NICK_WORDING)
+        )
 
     async def _on_registration_complete(self) -> None:
         """on_connect (376/422): SASL check, then JOIN the allowed channels."""
@@ -647,7 +663,9 @@ class IrcClient:
             return
         self._cancel_sasl_deadline()
         if self._sasl_configured and self._client._capabilities.get("sasl") is not True:
-            await self._fail_open(AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING)
+            await self._fail_open(
+                AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
+            )
             return
         for channel in self._config.channels:
             try:
@@ -797,9 +815,7 @@ class IrcClient:
     async def _cancel_background(self) -> None:
         current = asyncio.current_task()
         targets = [
-            task
-            for task in self._background
-            if not task.done() and task is not current
+            task for task in self._background if not task.done() and task is not current
         ]
         for task in targets:
             task.cancel()

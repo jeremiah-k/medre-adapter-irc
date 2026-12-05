@@ -1,6 +1,6 @@
 """Client-lane proof of the pydle IRC connection (``sdk`` lane only).
 
-Every test drives the real :class:`~medre.adapters.irc.client.IrcConnection`
+Every test drives the real :class:`~medre.adapters.irc.client.IrcClient`
 against the loopback fake IRC server in :mod:`tests.irc_helpers`, offline
 only. The module stays collectable without pydle: the SDK import happens
 inside :func:`_load`, mirroring telegram's sdk-marker discipline.
@@ -9,10 +9,8 @@ inside :func:`_load`, mirroring telegram's sdk-marker discipline.
 import asyncio
 import logging
 import pathlib
-import ssl
 
 import pytest
-
 from irc_helpers import (
     FakeIrcServer,
     build_server_tls_context,
@@ -21,19 +19,39 @@ from irc_helpers import (
     openssl_available,
     wait_until,
 )
+from medre.core.contracts import AdapterSendError
+
+from medre.adapters.irc.config import IrcConfig
 
 pytestmark = pytest.mark.sdk
 
 logging.getLogger("pydle").setLevel(logging.CRITICAL)
 
-TLS_WORDING = "IRC TLS certificate verification failed; check the server certificate or CA bundle"
+TLS_WORDING = (
+    "IRC TLS certificate verification failed; check the server certificate or CA bundle"
+)
 SASL_WORDING = "IRC SASL authentication failed; check sasl_username and sasl_password"
-NO_SASL_WORDING = "IRC server does not offer SASL; refusing to connect without authentication"
+NO_SASL_WORDING = (
+    "IRC server does not offer SASL; refusing to connect without authentication"
+)
 NICK_WORDING = "IRC nickname in use and no fallback nickname was accepted"
 
 
-def _listening_ports() -> set[int]:
-    """Loopback ports in LISTEN state, from /proc (Linux)."""
+def _own_listening_ports() -> set[int]:
+    """Listening loopback ports owned by this process, via fd inodes.
+
+    /proc/net/tcp is system-wide; matching its inode column against this
+    process's socket fds keeps the leak proof deterministic on a busy
+    machine. On any failure the check degrades to "nothing provable".
+    """
+    try:
+        own_inodes = set()
+        for link in pathlib.Path("/proc/self/fd").iterdir():
+            target = str(link.readlink())
+            if target.startswith("socket:["):
+                own_inodes.add(target[len("socket:[") : -1])
+    except OSError:
+        return set()
     ports: set[int] = set()
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -42,12 +60,9 @@ def _listening_ports() -> set[int]:
             continue
         for row in content.splitlines()[1:]:
             fields = row.split()
-            if len(fields) > 3 and fields[3] == "0A":
+            if len(fields) > 9 and fields[3] == "0A" and fields[9] in own_inodes:
                 ports.add(int(fields[1].rsplit(":", 1)[1], 16))
     return ports
-
-
-_BASELINE_LISTENERS = _listening_ports()
 
 
 def _load():
@@ -83,14 +98,14 @@ def tls_paths(tmp_path: pathlib.Path):
 @pytest.fixture
 async def server(tls_paths):
     cert, key = tls_paths
-    instance = await FakeIrcServer.start(tls_context=build_server_tls_context(cert, key))
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key)
+    )
     yield instance
     await instance.stop()
 
 
 def make_config(server, **overrides):
-    from medre.adapters.irc.config import IrcConfig
-
     values = {
         "adapter_id": "irc",
         "server": "127.0.0.1",
@@ -156,7 +171,7 @@ async def assert_no_leftover_tasks(*servers) -> None:
 
 
 async def test_open_reaches_registered_and_joined_with_caps(server, tls_paths):
-    module = _load()
+    _load()
     from medre.adapters.irc import protocols
 
     connection, _ = make_connection(server, tls_paths)
@@ -223,7 +238,9 @@ async def test_constructor_mapping_whitelists_pydle_kwargs(server, tls_paths):
 # ---------------------------------------------------------------------------
 
 
-async def test_sasl_plain_failure_is_permanent_and_does_not_ping_pong(server, tls_paths):
+async def test_sasl_plain_failure_is_permanent_and_does_not_ping_pong(
+    server, tls_paths
+):
     connection, _ = make_connection(server, tls_paths, sasl_password="wrong")
     with pytest.raises(Exception, match=r"SASL authentication failed") as excinfo:
         await connection.open()
@@ -305,9 +322,13 @@ async def test_sasl_external_success_with_client_certificate(tls_paths):
     )
     try:
         connection, _ = make_connection(
-            instance, tls_paths, sasl_mechanism="EXTERNAL",
-            sasl_username="", sasl_password="",
-            tls_client_cert=cert, tls_client_key=key,
+            instance,
+            tls_paths,
+            sasl_mechanism="EXTERNAL",
+            sasl_username="",
+            sasl_password="",
+            tls_client_cert=cert,
+            tls_client_key=key,
         )
         await connection.open()
         assert connection.healthy is True
@@ -325,8 +346,11 @@ async def test_sasl_external_without_certificate_is_permanent(tls_paths):
     )
     try:
         connection, _ = make_connection(
-            instance, tls_paths, sasl_mechanism="EXTERNAL",
-            sasl_username="", sasl_password="",
+            instance,
+            tls_paths,
+            sasl_mechanism="EXTERNAL",
+            sasl_username="",
+            sasl_password="",
         )
         with pytest.raises(Exception, match=r"SASL authentication failed") as excinfo:
             await connection.open()
@@ -349,7 +373,9 @@ async def test_tls_verification_rejects_untrusted_certificate(server):
     config = make_config(server)
     recorder = Recorder()
     connection = module.IrcClient(config, recorder)  # no injected factory
-    with pytest.raises(Exception, match="TLS certificate verification failed") as excinfo:
+    with pytest.raises(
+        Exception, match="TLS certificate verification failed"
+    ) as excinfo:
         await connection.open()
     assert excinfo.type.__name__ == "AdapterPermanentError"
     assert connection.failed is True
@@ -446,7 +472,9 @@ async def test_nick_exhaustion_is_permanent(tls_paths):
             Recorder(),
             tls_context_factory=client_tls_context_factory(cert),
         )
-        with pytest.raises(Exception, match="no fallback nickname was accepted") as excinfo:
+        with pytest.raises(
+            Exception, match="no fallback nickname was accepted"
+        ) as excinfo:
             await connection.open()
         assert excinfo.type.__name__ == "AdapterPermanentError"
         assert connection.failed is True
@@ -677,11 +705,9 @@ async def test_close_during_sasl_negotiation(tls_paths):
             tls_context_factory=client_tls_context_factory(cert),
         )
         open_task = asyncio.ensure_future(connection.open())
-        await wait_until(
-            lambda: "AUTHENTICATE PLAIN" in instance.received, timeout=5
-        )
+        await wait_until(lambda: "AUTHENTICATE PLAIN" in instance.received, timeout=5)
         await connection.close()
-        with pytest.raises(Exception):
+        with pytest.raises(AdapterSendError):
             await asyncio.wait_for(open_task, 5)
         await asyncio.wait_for(connection.wait_closed(), 2)
         await assert_no_leftover_tasks(instance)
@@ -704,7 +730,7 @@ async def test_close_during_connect(tls_paths):
         open_task = asyncio.ensure_future(connection.open())
         await wait_until(lambda: instance.connections, timeout=5)
         await connection.close()  # arrives while connect/registration in flight
-        with pytest.raises(Exception):
+        with pytest.raises(AdapterSendError):
             await asyncio.wait_for(open_task, 5)
         await asyncio.wait_for(connection.wait_closed(), 2)
         await assert_no_leftover_tasks(instance)
@@ -754,7 +780,9 @@ async def test_wait_closed_resolves_once_on_server_drop(server, tls_paths):
 async def test_ping_timeout_surfaces_closure(tls_paths):
     """K B.2 read-timeout row: PING probe, no reply, disconnect surfaces."""
     cert, key = tls_paths
-    instance = await FakeIrcServer.start(tls_context=build_server_tls_context(cert, key))
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key)
+    )
     try:
         module = _load()
         connection = module.IrcClient(
@@ -805,7 +833,7 @@ async def test_kick_rejoins_once_then_refusal_degrades(server, tls_paths):
 
 
 async def test_no_leftover_listening_sockets():
-    """Every fake server fixture stopped: no new loopback listener remains."""
+    """Every fake server fixture stopped: this process holds no listener."""
     await assert_no_leftover_tasks()
-    extra = _listening_ports() - _BASELINE_LISTENERS
-    assert not extra, f"listening sockets left open: {sorted(extra)}"
+    ports = _own_listening_ports()
+    assert not ports, f"listening sockets left open: {sorted(ports)}"
