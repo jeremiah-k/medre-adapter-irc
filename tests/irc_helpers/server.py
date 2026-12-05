@@ -137,6 +137,7 @@ class FakeIrcServer:
         close_on_first_line: bool = False,
         sasl_challenge_delay: float = 0.0,
         tls_context: ssl.SSLContext | None = None,
+        cap_ls_lines: list[str] | None = None,
     ) -> None:
         self.advertised_caps = advertised_caps
         self.nak_caps = set(nak_caps)
@@ -149,6 +150,9 @@ class FakeIrcServer:
         self.close_on_first_line = close_on_first_line
         self.sasl_challenge_delay = sasl_challenge_delay
         self.tls_context = tls_context
+        #: Split CAP LS reply, ergo-style: every entry but the last is sent
+        #: as a `*` continuation line, the last as the terminating line.
+        self.cap_ls_lines = list(cap_ls_lines) if cap_ls_lines else None
         self.host = "127.0.0.1"
         self.port = 0
         self._server: asyncio.Server | None = None
@@ -175,14 +179,25 @@ class FakeIrcServer:
         return server
 
     async def stop(self) -> None:
-        """Close every connection and the listener."""
+        """Close every connection and the listener.
+
+        The writers are closed BEFORE waiting: on Python 3.12+
+        ``Server.wait_closed()`` waits for the per-connection handlers,
+        and a handler blocks in ``readline()`` until the client sees EOF —
+        which only happens once the server side closes its writer. Waiting
+        first would deadlock against any client that is still open (for
+        example in a test that failed before closing its connection).
+        """
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
             self._server = None
         for connection in list(self.connections):
             try:
                 connection.writer.close()
+            except Exception:
+                pass
+        for connection in list(self.connections):
+            try:
                 await connection.writer.wait_closed()
             except Exception:
                 pass
@@ -337,6 +352,12 @@ class FakeIrcServer:
     def _cap(self, connection: _ConnectionState, line: str, args: list[str]) -> bool:
         sub = args[0].upper() if args else ""
         if sub == "LS":
+            if self.cap_ls_lines:
+                for index, fragment in enumerate(self.cap_ls_lines):
+                    terminator = index == len(self.cap_ls_lines) - 1
+                    star = "" if terminator else " *"
+                    self._send(connection, f":fake CAP * LS{star} :{fragment}")
+                return False
             self._send(connection, f":fake CAP * LS :{self.advertised_caps}")
             return False
         if sub == "REQ":

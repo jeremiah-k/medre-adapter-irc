@@ -192,6 +192,97 @@ async def test_open_reaches_registered_and_joined_with_caps(server, tls_paths):
     await connection.close()
 
 
+@pytest.mark.parametrize(
+    "cap_ls_lines",
+    [
+        pytest.param(
+            [
+                "account-notify away-notify batch cap-notify chghost "
+                "draft/multiline=max-bytes=4096 echo-message extended-join "
+                "invite-notify message-tags multi-prefix sasl=PLAIN,EXTERNAL "
+                "server-time setname account-tag",
+                "znc.in/playback znc.in/self-message",
+            ],
+            id="ergo-layout-supported-and-final-znc",
+        ),
+        pytest.param(
+            [
+                "account-notify away-notify chghost",
+                "echo-message message-tags multi-prefix sasl server-time "
+                "account-tag cap-notify",
+            ],
+            id="supported-caps-only-on-final-line",
+        ),
+        pytest.param(
+            [
+                "multi-prefix message-tags",
+                "account-notify chghost",
+                "sasl echo-message server-time account-tag cap-notify " "extended-join",
+            ],
+            id="sasl-on-a-later-line",
+        ),
+        pytest.param(
+            [
+                "echo-message message-tags multi-prefix sasl server-time "
+                "account-tag cap-notify",
+                "",
+            ],
+            id="empty-terminator-fragment",
+        ),
+    ],
+)
+async def test_multiline_cap_ls_302_negotiates_once_and_completes(
+    tls_paths, cap_ls_lines
+):
+    """A 302 capability listing spread over lines must negotiate once.
+
+    Stock pydle evaluates each ``CAP * LS`` line on its own, so a listing
+    whose FIRST line offers nothing pydle wants ends negotiation (CAP END)
+    before the later fragments arrive — registration then proceeds with no
+    sasl and no echo-message, and the adapter refuses to connect on every
+    server whose list spans several lines (lab-proven against ergo 2.7:
+    ``CAP * LS * :account-notify ... sasl=PLAIN,EXTERNAL ...`` then
+    ``CAP * LS :znc.in/playback znc.in/self-message``). The client
+    accumulates the ``*`` fragments and evaluates the union once at the
+    terminator: every supported capability ACKed, exactly one CAP REQ,
+    exactly one CAP END, SASL completed.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        cap_ls_lines=cap_ls_lines,
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        assert connection.healthy is True
+        caps = connection._client._capabilities
+        for name in (
+            "sasl",
+            "message-tags",
+            "echo-message",
+            "server-time",
+            "account-tag",
+            "cap-notify",
+        ):
+            assert caps.get(name) is True, (name, caps)
+        requests = [
+            line
+            for line in instance.received
+            if line.startswith("CAP REQ") or " CAP REQ " in line
+        ]
+        assert len(requests) == 1, instance.received
+        ends = [line for line in instance.received if line == "CAP END"]
+        assert len(ends) == 1, instance.received
+        assert any(" 903 " in line for line in instance.sent)  # SASL completed
+        await connection.close()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
 async def test_constructor_mapping_whitelists_pydle_kwargs(server, tls_paths):
     module = _load()
     config = make_config(

@@ -271,6 +271,33 @@ class _MedreClient(pydle.Client):
 
     # -- capability negotiation (K B.4/B.5) --------------------------------
 
+    async def on_raw_cap_ls(self, params):
+        """Accumulate one 302 capability listing before evaluating it.
+
+        pydle evaluates each ``CAP * LS`` line on its own: a fragment whose
+        capabilities are all unsupported marks them False and, finding
+        nothing to request, ends negotiation immediately — before the
+        remaining fragments arrive. On servers whose capability list spans
+        several lines (ergo and large networks reply that way to
+        ``CAP LS 302``) registration then proceeds with no ``sasl`` and no
+        ``echo-message`` at all. IRCv3 multi-value listings mark every
+        continuation line with the ``*`` parameter; the terminating line
+        carries no ``*``. The adapter accumulates the fragments and
+        evaluates the union once, at the terminator — exactly one CAP REQ
+        for everything supported, or one CAP END, never an early one. A
+        single-line listing (no ``*`` anywhere) evaluates directly.
+        """
+        pending = self._medre._cap_ls_pending
+        if params and params[0] == "*":
+            pending.append(params[1] if len(params) > 1 else "")
+            return
+        if pending:
+            pending.append(params[0] if params else "")
+            union = " ".join(pending)
+            pending.clear()
+            params = [union]
+        await super().on_raw_cap_ls(params)
+
     async def on_capability_server_time_available(self, value):
         """pydle 1.2.0 never requests server-time on its own (K B.5)."""
         return True
@@ -451,6 +478,8 @@ class IrcClient:
         self._refused: set[str] = set()
         self._last_send_at: float | None = None
         self._background: set[asyncio.Task] = set()
+        # Fragments of an in-flight 302 CAP LS listing (see on_raw_cap_ls).
+        self._cap_ls_pending: list[str] = []
 
     def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task:
         """Track a background task so close() can leave no task behind."""
