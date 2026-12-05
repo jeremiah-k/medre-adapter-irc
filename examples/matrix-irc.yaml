@@ -1,0 +1,32 @@
+runtime:
+  name: matrix-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist:
+        - "!room:example.org"
+      encryption_mode: plaintext
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+
+routes:
+  matrix_irc:
+    source_adapters:
+      - matrix_bridge
+    dest_adapters:
+      - irc_bridge
+    source_room: "!room:example.org"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

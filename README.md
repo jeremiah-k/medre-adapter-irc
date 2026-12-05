@@ -1,44 +1,34 @@
-# medre-adapter-irc
+# MEDRE IRC adapter
 
-The IRC adapter for MEDRE. This repository is a deliberate seed: it
-carries the shared family tooling and no adapter code yet.
+Bridge plain-text messages between selected IRC channels and other MEDRE
+adapters. The adapter connects over TLS with SASL and joins exactly the
+channels named in its allowed list.
 
-## Plan
+See the [setup guide](docs/setup.md) for network account setup, SASL
+configuration, and a [bidirectional Matrix route](examples/matrix-irc.yaml).
 
-The adapter is a first-party presentation adapter: one bidirectional
-plain-text route first, qualified through released MEDRE.
+## Capabilities
 
-- One IRC network per adapter instance. Receive and send plain text in
-  the channels named in the adapter's allowed list, channel traffic
-  only, with the family's relay attribution in both directions.
-- TLS on every connection. Authentication by SASL PLAIN (username and
-  password) or SASL EXTERNAL (client certificate); NickServ
-  identification stays out of the first release.
-- Negotiate the `sasl`, `message-tags`, `echo-message`, `server-time`,
-  `multi-prefix`, `extended-join` and `cap-notify` capabilities; never
-  relay the bridge's own lines back; prefer the server timestamp over
-  local receive time.
-- Respect the IRC line budget when sending, pace outbound traffic, and
-  reconnect with bounded backoff; an authentication failure stops the
-  adapter with an operator-facing reason instead of retrying.
-- The SDK contract target is pydle 1.2.0 (BSD-3-Clause), a dependency-
-  free Python IRC client library; wheel installation, resolved Python
-  support and the required IRC client methods qualify before any
-  adapter code.
+Bidirectional plain text in explicitly listed channels, one wire line per
+delivery: an outbound body is truncated, with its relay attribution prefix,
+to the adapter's byte budget inside the IRC line limit — the adapter never
+splits a delivery across lines. TLS on every connection. Authentication by
+SASL PLAIN (username and password) or SASL EXTERNAL (client certificate).
+The bridge negotiates the `sasl`, `message-tags`, `echo-message`,
+`server-time`, `multi-prefix`, `extended-join` and `cap-notify` capabilities,
+never relays its own lines back, and prefers the server timestamp. An
+authentication failure stops the adapter with an operator-facing reason
+instead of retrying.
 
-Attachments, files, edits, reactions, CTCP, and history catch-up stay
-deferred until the channel path is proven.
-[pydle](https://codeberg.org/shiz/pydle),
-[pydle on PyPI](https://pypi.org/project/pydle/),
-[RFC 2812](https://datatracker.ietf.org/doc/html/rfc2812).
+Private messages, attachments, files, edits, reactions, CTCP (including
+`ACTION`), and history catch-up stay outside this release.
+
+A delivery whose byte budget cannot accommodate any body text with its relay
+prefix is refused. Custom templates support numeric truncation of `sender`,
+`sender_short`, and `origin_label` in Unicode code points.
 
 ## Development
 
-The shared Trunk quality gate is the only tooling active in this seed:
-
-```bash
-.trunk/trunk check --fix --all
-.trunk/trunk check --all --no-fix --ci
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and the phase gate.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for package tests and release
+validation. Configuration, entry-point discovery, and the fake adapter
+import without the SDK; only the client module imports pydle.
