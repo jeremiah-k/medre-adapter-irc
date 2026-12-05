@@ -360,6 +360,44 @@ async def test_own_echo_and_action_lines_are_never_admitted(stack):
 
 
 # ---------------------------------------------------------------------------
+# ISUPPORT 005: ergo advertises CASEMAPPING=ascii and must register on it
+# ---------------------------------------------------------------------------
+
+
+async def test_server_advertising_ascii_casemapping_registers_and_relays(tls_paths):
+    """End to end on a network advertising CASEMAPPING=ascii.
+
+    ergo 2.7.0 sends ``CASEMAPPING=ascii`` in its 005 burst. Registration
+    must succeed, the channel must join, and relaying must deliver to the
+    wire. Channel identity keeps RFC1459 folding on the adapter side; the
+    remaining ISUPPORT items on the same line are not lost.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+        isupport_lines=["CASEMAPPING=ascii NETWORK=FakeNet"],
+    )
+    try:
+        built = build_stack(instance, (cert, key))
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            # pydle kept processing the rest of the 005 line.
+            assert built.adapter._session is not None
+            connection = built.adapter._session._connection
+            assert connection._client.network == "FakeNet"
+            result = await built.adapter.deliver(rendered("hello over ascii"))
+            assert result.confirmation_level == "remote_service"
+            await wait_until(lambda: len(client_privmsgs(instance)) == 1)
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+# ---------------------------------------------------------------------------
 # Scenario 5: SASL failure stops with the operator reason, no retry
 # ---------------------------------------------------------------------------
 

@@ -36,8 +36,9 @@
    server, channel and nickname values. Use an unencrypted Matrix room for
    this example. Channel names are compared case-insensitively with RFC 1459
    folding, but keep the configured spelling in both the allowlist and the
-   route. The adapter rejects explicitly advertised non-RFC1459 case
-   mappings rather than aliasing distinct channels.
+   route. The adapter accepts networks advertising RFC1459 or ASCII case
+   mapping (refusing any other advertised mapping) rather than aliasing
+   distinct channels.
 4. Put the Matrix credentials under the bridge's private MEDRE home. Use
    a dedicated Matrix account with access to the room.
 

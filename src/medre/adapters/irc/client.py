@@ -61,6 +61,10 @@ _TLS_WORDING = (
 )
 _NICK_WORDING = "IRC nickname in use and no fallback nickname was accepted"
 
+#: Case mappings the adapter accepts from a server's ISUPPORT 005 line.
+#: Channel identity folds with RFC1459 rules regardless (see channel_key).
+_SUPPORTED_CASEMAPPINGS = frozenset({"rfc1459", "ascii"})
+
 # Teardown graces. The session bounds close() from outside; these bound how
 # long close() itself waits for pydle's read loop and queued handlers before
 # cancelling them so no task is ever left behind.
@@ -457,11 +461,30 @@ class _MedreClient(pydle.Client):
         await rfc1459.RFC1459Support._rename_user(self, user, new)
 
     async def on_raw_005(self, message):
+        """Check the advertised case mapping before trusting channel identity.
+
+        The adapter folds channel identity with RFC1459 rules everywhere
+        (:func:`channel_key`), which is the conservative choice: RFC1459
+        folding merges at least as much as an ASCII server does, so no two
+        distinct server-side channels ever alias into one adapter-side
+        channel. A server advertising ``rfc1459`` or ``ascii``
+        (case-insensitively) is accepted; any other advertised mapping is
+        refused permanently with the value and the two supported mappings
+        named. A server that advertises no CASEMAPPING is accepted with
+        pydle's RFC1459 default. The remaining ISUPPORT items on the line
+        keep pydle's processing: this check never short-circuits it.
+        """
         assert self._medre is not None
         for item in message.params[1:]:
             name, _, value = item.partition("=")
-            if name.upper() == "CASEMAPPING" and value.lower() != "rfc1459":
-                wording = "IRC network must use RFC1459 CASEMAPPING"
+            if (
+                name.upper() == "CASEMAPPING"
+                and value.lower() not in _SUPPORTED_CASEMAPPINGS
+            ):
+                wording = (
+                    f"IRC network advertises unsupported CASEMAPPING={value}; "
+                    "this adapter supports RFC1459 or ASCII case mapping"
+                )
                 await self._medre._fail_open(
                     AdapterPermanentError(wording), log=wording
                 )

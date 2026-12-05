@@ -36,7 +36,10 @@ Default attribution can be omitted when needed to leave room for the body.
 A delivery whose custom prefix leaves no room for body text is refused. Custom templates support numeric truncation of `sender`,
 `sender_short`, and `origin_label` in Unicode code points.
 
-Networks must use RFC 1459 case mapping (the default when not advertised).
+Networks must advertise RFC1459 or ASCII case mapping; anything else is
+refused at registration. Channel identity always folds with RFC1459 rules
+(the conservative choice: it merges at least as much as ASCII does), and a
+network that advertises no case mapping defaults to RFC1459 folding.
 Channel names occupy at most 50 UTF-8 bytes. A refused initial join leaves
 partial membership degraded; if no channel joined, startup fails. While any
 configured channel is unjoined, sends are refused before writing. Only joined

@@ -1477,6 +1477,86 @@ async def test_adapter_subset_request_when_server_offers_less(tls_paths):
         await instance.stop()
 
 
+def _isupport(connection, line: str):
+    """Feed one raw server line through the client's own parse path."""
+    client = connection._client
+    client.encoding = "utf-8"
+    client._receive_buffer += line.encode("utf-8") + b"\r\n"
+    assert client._has_message()
+    return client._parse_message()
+
+
+async def test_isupport_casemapping_ascii_is_accepted(server, tls_paths):
+    """CASEMAPPING=ascii registers; the connection stays open.
+
+    ergo 2.7.0 advertises ``CASEMAPPING=ascii``; the adapter supports
+    RFC1459 and ASCII case mapping, so this ISUPPORT item must not fail
+    the connection. The rest of the line keeps pydle's processing (the
+    NETWORK record below is only set by pydle's own ISUPPORT handler).
+    Adapter-side channel identity folds with RFC1459 rules regardless
+    (``channel_key``): RFC1459 folding merges at least as much as an
+    ASCII server does, so it stays the conservative choice.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection._client.on_raw(
+        _isupport(
+            connection,
+            ":fake 005 medrebot CASEMAPPING=ascii NETWORK=FakeNet"
+            " :are supported by this server"
+        )
+    )
+    assert not connection.failed
+    assert connection._client._isupport.get("CASEMAPPING") == "ascii"
+    assert connection._client._case_mapping == "ascii"
+    # Other ISUPPORT items on the same line are not lost.
+    assert connection._client.network == "FakeNet"
+
+
+async def test_isupport_casemapping_value_comparison_is_case_insensitive(
+    server, tls_paths
+):
+    connection, _ = make_connection(server, tls_paths)
+    await connection._client.on_raw(
+        _isupport(
+            connection,
+            ":fake 005 medrebot CASEMAPPING=RFC1459 :are supported by this server"
+        )
+    )
+    assert not connection.failed
+    assert connection._client._isupport.get("CASEMAPPING") == "RFC1459"
+
+
+async def test_isupport_without_casemapping_is_accepted(server, tls_paths):
+    """No advertised CASEMAPPING keeps the RFC1459 default connection."""
+    connection, _ = make_connection(server, tls_paths)
+    await connection._client.on_raw(
+        _isupport(
+            connection,
+            ":fake 005 medrebot NETWORK=FakeNet :are supported by this server"
+        )
+    )
+    assert not connection.failed
+    assert connection._client._isupport.get("NETWORK") == "FakeNet"
+
+
+async def test_isupport_unsupported_casemapping_refused_with_supported_set(
+    server, tls_paths
+):
+    """A mapping outside {RFC1459, ASCII} fails open, naming the value."""
+    connection, _ = make_connection(server, tls_paths)
+    await connection._client.on_raw(
+        _isupport(
+            connection,
+            ":fake 005 medrebot CASEMAPPING=cp1252 :are supported by this server"
+        )
+    )
+    assert connection.failed
+    wording = str(connection._failure).lower()
+    assert "cp1252" in wording
+    assert "rfc1459" in wording
+    assert "ascii" in wording
+
+
 async def test_server_error_line_kills_connection_without_false_records(
     server, tls_paths, caplog
 ):

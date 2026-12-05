@@ -144,8 +144,12 @@ class FakeIrcServer:
         cap_ls_lines: list[str] | None = None,
         rst_on_quit: bool = False,
         suppress_echo: bool = False,
+        isupport_lines: list[str] | None = None,
     ) -> None:
         self.suppress_echo = suppress_echo
+        #: ISUPPORT (005) lines sent during registration, one per entry;
+        #: empty (the default) keeps the historical no-005 behaviour.
+        self.isupport_lines = list(isupport_lines or [])
         self.advertised_caps = advertised_caps
         self.nak_caps = set(nak_caps)
         self.taken_nicks = set(taken_nicks)
@@ -496,6 +500,11 @@ class FakeIrcServer:
         ):
             self._send(connection, f":fake {number} {nick} :{text}")
         self._send(connection, f":fake 004 {nick} fake 1.0 iowx msovkbv bkloveuh")
+        for entry in self.isupport_lines:
+            self._send(
+                connection,
+                f":fake 005 {nick} {entry} :are supported by this server",
+            )
         self._send(connection, f":fake MODE {nick} +i")
         self._send(connection, f":fake 375 {nick} :- fake message of the day -")
         self._send(connection, f":fake 372 {nick} :proof-of-life fake server")

@@ -90,6 +90,20 @@ def test_duplicate_channels_are_detected_across_case_folding():
         config.validate()
 
 
+def test_channels_colliding_only_under_rfc1459_folding_are_refused():
+    """``#a[b]`` folds onto ``#a{b}`` under RFC1459: one channel, not two.
+
+    The ASCII spellings are distinct, but RFC1459 folding (the key every
+    allowlist and membership comparison uses) maps ``[`` and ``]`` onto
+    ``{`` and ``}``, so configuring both would alias one channel with two
+    spellings. Configuration must refuse the pair up front.
+    """
+    assert channel_key("#a[b]") == channel_key("#a{b}")
+    config = IrcConfig("bridge", "irc.example.org", ("#a{b}", "#a[b]"))
+    with pytest.raises(ValueError, match="same channel twice"):
+        config.validate()
+
+
 @pytest.mark.parametrize(
     "raw, expected",
     [
