@@ -44,10 +44,12 @@ if TYPE_CHECKING:
 
 _TEXT_RENDERER = TextRenderer()
 
-# One wire line is 512 bytes including CRLF. The adapter declares
+# One wire line is 512 bytes including CRLF. The outbound tag block
+# ("@+medre=1 ", 10 bytes), the PRIVMSG command and the longest legal
+# channel (50 bytes) leave at most 440 body bytes; the adapter declares
 # ``CAPABILITIES.max_text_bytes`` with the same bound so planning never
-# budgets a body that cannot fit after the PRIVMSG overhead.
-TEXT_BYTES_LIMIT = 450
+# budgets a body the client would have to refuse.
+TEXT_BYTES_LIMIT = 440
 
 
 class IrcRenderer:

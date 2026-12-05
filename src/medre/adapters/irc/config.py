@@ -18,9 +18,11 @@ SAMPLE_CHANNEL = "#medre"
 CHANNEL_PATTERN = re.compile(r"#(?![ \x07,])[^\x00-\x1f\x07, :]{1,49}\Z")
 NICK_PATTERN = re.compile(r"[A-Za-z_`\[\]\\^{}|][A-Za-z0-9_`\[\]\\^{}|\-]{0,62}")
 SASL_MECHANISMS = ("PLAIN", "EXTERNAL")
-# 512-byte wire line minus "PRIVMSG " minus CRLF minus " :" minus a 50-byte
-# channel leaves the largest body one line can carry.
-TEXT_BYTES_LIMIT = 450
+# The client tags every outbound line with the 10-byte client-only block
+# "@+medre=1 ". The heaviest legal wire line is therefore
+# "@+medre=1 PRIVMSG " (18) + the longest configured channel (50) + " :"
+# (2) + body + CRLF (2) <= 512, leaving at most 440 body bytes.
+TEXT_BYTES_LIMIT = 440
 MAX_TEXT_BYTES_DEFAULT = 400
 
 

@@ -13,7 +13,7 @@ CAPABILITIES = AdapterCapabilities(
     direct_messages=False,
     channels=True,
     topic_rooms=False,
-    max_text_bytes=450,
+    max_text_bytes=440,
     max_text_chars=None,
     threads="unsupported",
 )

@@ -959,3 +959,49 @@ async def test_naive_unparsable_and_missing_time_tags_never_lose_a_line(stack):
     diagnostics = stack.adapter.diagnostics()
     assert diagnostics["invalid_time_tag"] == 2
     assert diagnostics["failed_inbound"] == 0
+
+
+# ---------------------------------------------------------------------------
+# The hard ceiling renders, delivers and fits one 512-byte wire line
+# ---------------------------------------------------------------------------
+
+
+async def test_hard_ceiling_body_fits_one_tagged_wire_line(server, tls_paths):
+    """A body at the hard ceiling must survive renderer → session → wire.
+
+    R1's arithmetic: the outbound tag block (+medre=1) and the longest
+    legal channel (50 bytes) leave at most 440 body bytes; the previous
+    450 ceiling let the renderer approve a body the client then refused
+    permanently on a maxed configuration. The ceiling test drives a
+    440-byte body at a 50-byte channel through deliver to the real client
+    and asserts the single wire line stayed within 512 bytes.
+    """
+    from medre.adapters.irc.config import TEXT_BYTES_LIMIT
+    from medre.adapters.irc.profile import CAPABILITIES
+    from medre.adapters.irc.renderer import TEXT_BYTES_LIMIT as RENDERER_LIMIT
+
+    # The three declared ceilings agree (config, renderer, capabilities).
+    assert TEXT_BYTES_LIMIT == RENDERER_LIMIT == CAPABILITIES.max_text_bytes
+
+    long_channel = "#" + "a" * 49  # 50 bytes: the channel pattern maximum
+    built = build_stack(
+        server,
+        tls_paths,
+        channels=(long_channel,),
+        max_text_bytes=TEXT_BYTES_LIMIT,
+    )
+    try:
+        await built.adapter.start(built.ctx)
+        assert await healthy_within(built) == "healthy"
+        body = "x" * TEXT_BYTES_LIMIT
+        result = await built.adapter.deliver(rendered(body, target=long_channel))
+        assert result.confirmation_level == "remote_service"
+        wire = client_privmsgs(server)
+        assert len(wire) == 1
+        encoded = wire[0].encode("utf-8")
+        assert len(encoded) + 2 <= 512  # the line plus CRLF fits RFC 1459
+        # One byte over the ceiling is refused before any write.
+        with pytest.raises(AdapterPermanentError):
+            await built.adapter.deliver(rendered(body + "x", target=long_channel))
+    finally:
+        await built.adapter.stop(5.0)
