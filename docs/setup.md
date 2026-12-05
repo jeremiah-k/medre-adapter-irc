@@ -23,17 +23,21 @@
    ```
 
 3. SASL PLAIN needs both `sasl_username` (public, the example carries it)
-   and `sasl_password`. Supply the SASL credential through the environment,
+   and `sasl_password`. Replace `sasl_username` with the account created in
+   step 1. Supply the SASL credential through the environment,
    never in the config file. For SASL PLAIN export
    `MEDRE_ADAPTER__IRC_BRIDGE__SASL_PASSWORD` (the token follows the
    adapter instance name in the route file). For SASL EXTERNAL set
-   `tls_client_cert` and `tls_client_key` in the adapter section instead.
+   `sasl_mechanism: EXTERNAL`, `tls_client_cert` and `tls_client_key` in
+   the adapter section instead. Both files must form a loadable certificate
+   and private-key pair.
    Copy [the example route](../examples/matrix-irc.yaml) into the working
    directory and replace the Matrix homeserver, user, room and the IRC
    server, channel and nickname values. Use an unencrypted Matrix room for
    this example. Channel names are compared case-insensitively with RFC 1459
    folding, but keep the configured spelling in both the allowlist and the
-   route.
+   route. The adapter rejects explicitly advertised non-RFC1459 case
+   mappings rather than aliasing distinct channels.
 4. Put the Matrix credentials under the bridge's private MEDRE home. Use
    a dedicated Matrix account with access to the room.
 
@@ -62,10 +66,10 @@
 6. Verify the route with human accounts in both directions. Send a message
    in a channel that is not in the allowlist and confirm nothing is bridged.
    Restart MEDRE and confirm the same lines are not admitted twice; inbound
-   identity survives reconnects through the server `msgid` tag or a
-   deterministic digest of the line. Stop the IRC connection and confirm the
-   adapter reconnects at a bounded rate. Revoke the SASL password and
-   confirm the adapter stops with an operator-facing reason instead of
+   identity survives reconnects only when the server preserves its `msgid`
+   or a usable server timestamp. The restart regression preserves `msgid`. Stop the IRC connection and confirm the
+   adapter reconnects at a bounded rate. Revoke the SASL password,
+   disconnect the IRC connection while MEDRE is running, and confirm the adapter stops with an operator-facing reason instead of
    retrying.
 
 Check redaction before sharing logs or a support bundle: search them for
@@ -86,12 +90,13 @@ the SASL password and certificate key paths — the password must not appear.
   nick, text and timestamp; collision-free deduplication then relies on the
   preserved (millisecond) server-time precision, and two identical lines
   from one nick inside one timestamp quantum admit once. With `msgid`
-  (ircd-side, IRCv3) identity is exact.
+  (ircd-side, IRCv3) identity is exact. Without either stable fact, each
+  arrival receives a fresh identity; replay deduplication is not guaranteed.
 - Own-line suppression rests on the active-nickname comparison the client
   performs (case-folded, following nick changes). During the brief window
   between a server-forced nick change and the client observing it, the
-  bridge's own echo could be classified as foreign; the echo-window
-  correlation is the second layer.
+  bridge's own echo could be classified as foreign. Correlation is only
+  used to confirm a write, not to infer sender identity.
 - pydle applies the IRCv3 tag unescape table in tag order; values crafted
   with overlapping escapes can decode differently from strict
   implementations (upstream behaviour; the bridge never re-unescapes

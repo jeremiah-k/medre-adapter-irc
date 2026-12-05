@@ -3,8 +3,8 @@
 - Implement the pydle-backed connection (`IrcClient`, the only module that
   imports pydle): whitelisted constructor mapping, explicit `tls_verify`,
   short-circuited 904/905, mechanism validation before registration,
-  adapter-tracked read loop and per-message handlers, per-channel echo
-  correlation with the client-only `+medre=1` tag, refusal of any body that
+  adapter-tracked read loop and per-message handlers, per-write echo
+  correlation with a unique client-only `+medre` tag when negotiated, refusal of any body that
   still carries CR/LF/NUL, and one rejoin per kick with refusals left
   degraded.
 - Accumulate a multi-line `CAP LS 302` listing before evaluating it:
@@ -21,13 +21,13 @@
   stop budget); the dead SASL-deadline machinery is removed in favour of
   the documented connect-timeout bound.
 - A server-time tag that is missing, unparsable or naive never loses a
-  line: it is counted as `invalid_time_tag` in diagnostics and the session
-  clock is used (previously a naive tag failed admission and the message
+  line: the session clock is used and only present invalid tags increment
+  `invalid_time_tag` in diagnostics (previously a naive tag failed admission and the message
   was silently dropped).
 - The renderer flattens line breaks and NUL before the attribution and
   byte-budget arithmetic; the hard body ceiling drops from 450 to 440
-  bytes because the outbound tag block (`@+medre=1 `) shares the 512-byte
-  wire line with the command and the longest channel. A body the client
+  bytes. Correlation is omitted if its tag would exceed the conservative
+  512-byte wire limit; such sends retain local handoff evidence only. A body the client
   must refuse surfaces as `AdapterPermanentError` end to end, never as a
   transient failure.
 - Lines arriving during the stopping window are counted as dropped, the

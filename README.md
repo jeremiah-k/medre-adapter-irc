@@ -23,8 +23,8 @@ feature mixins additionally request `account-notify`, `away-notify`,
 advertises them; relaying does not depend on those five. ergo 2.7.0 ACKed
 all thirteen. The bridge never relays its own lines back, and prefers the
 server timestamp. A server-time tag that
-is missing, unparsable or naive never loses the line: it is counted as
-`invalid_time_tag` in the adapter diagnostics and the session clock is used.
+is missing, unparsable or naive falls back to the session clock. Only
+a present but unusable tag increments `invalid_time_tag` in diagnostics.
 TLS verification always uses the system trust store, and an authentication
 or certificate failure stops the adapter with an operator-facing reason
 instead of retrying.
@@ -32,9 +32,22 @@ instead of retrying.
 Private messages, attachments, files, edits, reactions, CTCP (including
 `ACTION`), and history catch-up stay outside this release.
 
-A delivery whose byte budget cannot accommodate any body text with its relay
-prefix is refused. Custom templates support numeric truncation of `sender`,
+Default attribution can be omitted when needed to leave room for the body.
+A delivery whose custom prefix leaves no room for body text is refused. Custom templates support numeric truncation of `sender`,
 `sender_short`, and `origin_label` in Unicode code points.
+
+Networks must use RFC 1459 case mapping (the default when not advertised).
+Channel names occupy at most 50 UTF-8 bytes. A refused initial join leaves
+partial membership degraded; if no channel joined, startup fails. While any
+configured channel is unjoined, sends are refused before writing. Only joined
+channels can supply ingress. Pre-start server-timestamped history is durably
+suppressed rather than routed.
+
+Remote-service confirmation requires the server to return the unique
+client-only correlation tag and a `msgid`; otherwise confirmation is local
+transport only. Servers without `message-tags`, and lines whose correlation
+tag would exceed the conservative wire budget, receive untagged PRIVMSGs.
+A local write is not recipient acknowledgement.
 
 ## Development
 
