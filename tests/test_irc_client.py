@@ -18,7 +18,6 @@ from irc_helpers import (
     client_tls_context_factory,
     generate_certificate,
     openssl_available,
-    silence_wire_logging,
     wait_until,
 )
 from medre.core.contracts import AdapterSendError
@@ -27,7 +26,6 @@ from medre.adapters.irc.config import IrcConfig
 
 pytestmark = pytest.mark.sdk
 
-silence_wire_logging()
 
 TLS_WORDING = (
     "IRC TLS certificate verification failed; check the server certificate or CA bundle"
@@ -49,17 +47,20 @@ def _own_listening_ports() -> set[int]:
     try:
         own_inodes = set()
         for link in pathlib.Path("/proc/self/fd").iterdir():
-            target = str(link.readlink())
+            try:
+                target = str(link.readlink())
+            except FileNotFoundError:
+                continue
             if target.startswith("socket:["):
                 own_inodes.add(target[len("socket:[") : -1])
     except OSError:
-        return set()
+        pytest.skip("process socket inventory is unavailable")
     ports: set[int] = set()
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             content = pathlib.Path(path).read_text()
         except OSError:
-            continue
+            pytest.skip("process TCP inventory is unavailable")
         for row in content.splitlines()[1:]:
             fields = row.split()
             if len(fields) > 9 and fields[3] == "0A" and fields[9] in own_inodes:
@@ -679,7 +680,9 @@ async def test_no_whois_amplification_on_foreign_speakers(server, tls_paths):
     for index in range(3):
         await server.send_privmsg("#medre", f"speaker{index}", f"hi {index}")
     await recorder.wait(3)
-    await wait_until(lambda: server.whois_count == 0, timeout=0.5)
+    await wait_until(lambda: not connection._client._raw_tasks)
+    await connection._client.rawmsg("PING", "whois-barrier")
+    await wait_until(lambda: server.ping_count > 0)
     assert server.whois_count == 0
     await connection.close()
 
@@ -701,11 +704,12 @@ async def test_send_paces_two_lines(server, tls_paths):
     del server.received[:]
     del server.received_times[:]
     await connection.send(_outbound("#medre", "first"))
+    first_sent = connection._last_send_at
     await connection.send(_outbound("#medre", "second"))
     privmsgs = [line for line in server.received if " PRIVMSG " in line]
     assert len(privmsgs) == 2
-    times = server.received_times[-2:]
-    assert times[1] - times[0] >= 0.3
+    assert first_sent is not None and connection._last_send_at is not None
+    assert connection._last_send_at - first_sent >= 0.3
     await connection.close()
 
 
@@ -737,12 +741,13 @@ async def test_send_returns_echo_msgid(server, tls_paths):
 async def test_send_returns_none_without_echo(tls_paths):
     cert, key = tls_paths
     caps = (
-        "sasl server-time message-tags multi-prefix extended-join "
+        "sasl echo-message server-time message-tags multi-prefix extended-join "
         "account-tag cap-notify"
     )
     instance = await FakeIrcServer.start(
         tls_context=build_server_tls_context(cert, key),
         advertised_caps=caps,
+        suppress_echo=True,
     )
     try:
         module = _load()
@@ -889,12 +894,13 @@ async def test_echo_for_another_channel_never_confirms_a_send(server, tls_paths)
     """
     cert, key = tls_paths
     caps = (
-        "sasl server-time message-tags multi-prefix extended-join "
+        "sasl echo-message server-time message-tags multi-prefix extended-join "
         "account-tag cap-notify"
     )
     instance = await FakeIrcServer.start(
         tls_context=build_server_tls_context(cert, key),
         advertised_caps=caps,
+        suppress_echo=True,
         sasl_username="bridge",
         sasl_password="secret",
     )
@@ -915,12 +921,19 @@ async def test_echo_for_another_channel_never_confirms_a_send(server, tls_paths)
             timeout=4,
         )
         # The same body, echoed for the OTHER channel: must not confirm.
-        await instance.send_line(":medrebot!bridge@fake PRIVMSG #alpha :correlate me")
+        tag = next(
+            line.split(" ", 1)[0][1:]
+            for line in instance.received
+            if "PRIVMSG #beta" in line
+        )
+        await instance.send_line(
+            f"@msgid=wrong;{tag} :medrebot!bridge@fake PRIVMSG #alpha :correlate me"
+        )
         await asyncio.sleep(0.2)
         assert not send_task.done()
         # The matching beta echo confirms with the server's msgid.
         await instance.send_line(
-            "@msgid=iso-1 :medrebot!bridge@fake PRIVMSG #beta :correlate me"
+            f"@msgid=iso-1;{tag} :medrebot!bridge@fake PRIVMSG #beta :correlate me"
         )
         msgid = await asyncio.wait_for(send_task, 4)
         assert msgid == "iso-1"
@@ -1134,11 +1147,14 @@ async def test_close_during_tls_handshake_is_bounded_and_clean(tls_paths):
     import asyncio
     import time
 
+    hello_seen = asyncio.Event()
+
     async def stalling_server(reader, writer):
         # Accept TCP, read the ClientHello, then hold until the peer
         # closes: the TLS handshake never completes.
         try:
-            await reader.read(1024)
+            if await reader.read(1024):
+                hello_seen.set()
             await reader.read(1024)
         except (ConnectionResetError, asyncio.CancelledError):
             pass
@@ -1154,7 +1170,7 @@ async def test_close_during_tls_handshake_is_bounded_and_clean(tls_paths):
         )
         connection = module.IrcClient(config, Recorder())
         open_task = asyncio.ensure_future(connection.open())
-        await wait_until(lambda: connection._open_task is not None, timeout=4)
+        await asyncio.wait_for(hello_seen.wait(), 4)
         started = time.monotonic()
         await asyncio.wait_for(connection.close(), 2.0)
         elapsed = time.monotonic() - started
@@ -1507,3 +1523,40 @@ async def test_server_error_line_kills_connection_without_false_records(
     assert len(reasons) == 1, reasons
     await asyncio.wait_for(connection.wait_closed(), 2.0)
     await assert_no_leftover_tasks(server)
+
+
+async def test_late_echo_never_confirms_a_later_identical_write(tls_paths):
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key), suppress_echo=True
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        assert await connection.send(_outbound("#medre", "same")) is None
+        first = next(
+            line.split(" ", 1)[0][1:]
+            for line in instance.received
+            if "PRIVMSG #medre" in line
+        )
+        task = asyncio.create_task(connection.send(_outbound("#medre", "same")))
+        await wait_until(
+            lambda: sum("PRIVMSG #medre" in line for line in instance.received) == 2
+        )
+        second = next(
+            line.split(" ", 1)[0][1:]
+            for line in reversed(instance.received)
+            if "PRIVMSG #medre" in line
+        )
+        assert first != second
+        await instance.send_line(
+            f"@msgid=old;{first} :medrebot!bridge@fake PRIVMSG #medre :same"
+        )
+        await instance.send_line(
+            f"@msgid=new;{second} :medrebot!bridge@fake PRIVMSG #medre :same"
+        )
+        assert await task == "new"
+        assert not connection._pending_echoes
+        await connection.close()
+    finally:
+        await instance.stop()

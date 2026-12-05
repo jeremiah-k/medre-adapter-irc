@@ -37,16 +37,18 @@ def attribution(
 
 
 def message_id_for(
-    *, channel: str, nick: str, text: str, timestamp: datetime, msgid: str | None
+    *, channel: str, nick: str, text: str, timestamp: datetime | None, msgid: str | None
 ) -> str:
     """Choose the identity a canonical event_id is built from.
 
-    A server-assigned ``msgid`` tag is authoritative. Without one the same
-    wire line maps to the same synthetic identity across a reconnect, so a
-    server that replays buffered lines after a rejoin cannot double-admit.
+    A server-assigned ``msgid`` is authoritative. A usable server timestamp
+    gives a deterministic fallback. Without either, no replay identity is
+    available: allocate a fresh ID rather than conflate identical live lines.
     """
     if msgid:
         return msgid
+    if timestamp is None:
+        return uuid4().hex
     digest = hashlib.sha256(
         "\x1f".join(
             (channel, nick, text, timestamp.astimezone(UTC).isoformat())

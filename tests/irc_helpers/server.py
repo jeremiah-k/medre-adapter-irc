@@ -33,6 +33,7 @@ _RST_AFTER_QUIT_DELAY = 0.15
 
 _REFUSAL_LINES = {
     "473": "Cannot join channel (+i)",
+    "474": "Cannot join channel (+b)",
     "475": "Cannot join channel (+k)",
     "471": "Cannot join channel (+l)",
     "403": "No such channel",
@@ -106,6 +107,7 @@ class _ConnectionState:
         self.nick: str | None = None
         self.user_sent = False
         self.registered = False
+        self.cap_negotiating = False
         self.sasl_mechanism: str | None = None
         self.sasl_ok = False
         self.acked_caps: set[str] = set()
@@ -141,7 +143,9 @@ class FakeIrcServer:
         tls_context: ssl.SSLContext | None = None,
         cap_ls_lines: list[str] | None = None,
         rst_on_quit: bool = False,
+        suppress_echo: bool = False,
     ) -> None:
+        self.suppress_echo = suppress_echo
         self.advertised_caps = advertised_caps
         self.nak_caps = set(nak_caps)
         self.taken_nicks = set(taken_nicks)
@@ -233,18 +237,7 @@ class FakeIrcServer:
         connection = self.current
         if connection is None:
             raise RuntimeError("no client connection is open")
-        prefix = ""
-        if "message-tags" in connection.acked_caps:
-            self.msgid_counter += 1
-            fields = [f"msgid=msg-{self.msgid_counter}"]
-            # Real ircds gate the account tag on the account-tag capability,
-            # not on message-tags (lab-proven against ergo).
-            if "account-tag" in connection.acked_caps:
-                fields.append(f"account={account}")
-            if "server-time" in connection.acked_caps:
-                now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                fields.insert(0, f"time={now}")
-            prefix = "@" + ";".join(fields) + " "
+        prefix = self._message_tags(connection, account)
         self._send(connection, f"{prefix}:{nick}!user@host PRIVMSG {channel} :{text}")
 
     async def kick(self, channel: str, *, reason: str = "bye") -> None:
@@ -252,6 +245,7 @@ class FakeIrcServer:
         connection = self.current
         if connection is None or connection.nick is None:
             raise RuntimeError("no registered client connection is open")
+        connection.joined.discard(channel)
         self._send(
             connection,
             f":op!op@fake KICK {channel} {connection.nick} :{reason}",
@@ -336,6 +330,7 @@ class FakeIrcServer:
 
     async def _dispatch(self, connection: _ConnectionState, line: str) -> bool:
         """Handle one client line. Returns True when the socket must close."""
+        original_line = line
         if line.startswith("@"):
             # Strip the IRCv3 message-tags block before dispatching.
             _, _, line = line.partition(" ")
@@ -359,7 +354,7 @@ class FakeIrcServer:
             await self._join(connection, args[0].lstrip(":") if args else "")
             return False
         if verb == "PRIVMSG":
-            self._privmsg(connection, line)
+            self._privmsg(connection, original_line)
             return False
         if verb == "PING":
             self.ping_count += 1
@@ -385,14 +380,15 @@ class FakeIrcServer:
                 # alive for a beat after QUIT so the reader is provably
                 # still inside the read task when the bridge awaits it,
                 # then abort (RST, no close_notify).
-                loop = asyncio.get_running_loop()
-                loop.call_later(_RST_AFTER_QUIT_DELAY, self.reset_connection)
+                await asyncio.sleep(_RST_AFTER_QUIT_DELAY)
+                connection.writer.transport.abort()
             return True
         return False
 
     def _cap(self, connection: _ConnectionState, line: str, args: list[str]) -> bool:
         sub = args[0].upper() if args else ""
         if sub == "LS":
+            connection.cap_negotiating = True
             if self.cap_ls_lines:
                 for index, fragment in enumerate(self.cap_ls_lines):
                     terminator = index == len(self.cap_ls_lines) - 1
@@ -405,13 +401,18 @@ class FakeIrcServer:
             rest = line.split(" ", 2)[2] if line.count(" ") >= 2 else ""
             requested = rest[1:] if rest.startswith(":") else rest
             names = [name.lstrip("-~=") for name in requested.split()]
-            if any(name in self.nak_caps for name in names):
+            offered = {
+                cap.split("=", 1)[0]
+                for cap in " ".join(self.cap_ls_lines or [self.advertised_caps]).split()
+            }
+            if any(name in self.nak_caps or name not in offered for name in names):
                 self._send(connection, f":fake CAP * NAK :{requested}")
             else:
                 self._send(connection, f":fake CAP * ACK :{requested}")
                 connection.acked_caps.update(names)
             return False
         if sub == "END":
+            connection.cap_negotiating = False
             self._maybe_register(connection)
             return False
         return False
@@ -452,7 +453,7 @@ class FakeIrcServer:
             return
         if self.silent:
             return
-        ok = self._check_plain(payload)
+        ok = connection.sasl_mechanism == "PLAIN" and self._check_plain(payload)
         if ok:
             self._sasl_success(connection)
         else:
@@ -480,7 +481,7 @@ class FakeIrcServer:
         self._maybe_register(connection)
 
     def _maybe_register(self, connection: _ConnectionState) -> None:
-        if connection.registered:
+        if connection.registered or connection.cap_negotiating:
             return
         if connection.nick is None or not connection.user_sent:
             return
@@ -520,9 +521,14 @@ class FakeIrcServer:
         connection.joined.add(channel)
 
     def _privmsg(self, connection: _ConnectionState, line: str) -> None:
+        client_tags: list[str] = []
         if line.startswith("@"):
-            # Strip the client-only tag block before parsing the message.
-            _, _, line = line.partition(" ")
+            if "message-tags" not in connection.acked_caps:
+                return
+            raw_tags, _, line = line.partition(" ")
+            client_tags = [
+                tag for tag in raw_tags[1:].split(";") if tag.startswith("+")
+            ]
         parts = line.split(" ", 2)
         target = parts[1] if len(parts) > 1 else ""
         body = parts[2] if len(parts) > 2 else ""
@@ -530,17 +536,23 @@ class FakeIrcServer:
             body = body[1:]
         if not connection.registered or target not in connection.joined:
             return
-        if "echo-message" not in connection.acked_caps:
+        if self.suppress_echo or "echo-message" not in connection.acked_caps:
             return
         nick = connection.nick or "anon"
-        prefix = ""
+        prefix = self._message_tags(connection, "bridge", client_tags)
+        self._send(connection, f"{prefix}:{nick}!bridge@fake PRIVMSG {target} :{body}")
+
+    def _message_tags(
+        self, connection: _ConnectionState, account: str, client_tags: list[str] | None = None
+    ) -> str:
+        fields: list[str] = []
         if "message-tags" in connection.acked_caps:
             self.msgid_counter += 1
-            fields = [f"msgid=msg-{self.msgid_counter}"]
-            if "account-tag" in connection.acked_caps:
-                fields.append("account=bridge")
-            if "server-time" in connection.acked_caps:
-                now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                fields.insert(0, f"time={now}")
-            prefix = "@" + ";".join(fields) + " "
-        self._send(connection, f"{prefix}:{nick}!bridge@fake PRIVMSG {target} :{body}")
+            fields.append(f"msgid=msg-{self.msgid_counter}")
+            fields.extend(client_tags or ())
+        if "account-tag" in connection.acked_caps:
+            fields.append(f"account={account}")
+        if "server-time" in connection.acked_caps:
+            now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            fields.insert(0, f"time={now}")
+        return "@" + ";".join(fields) + " " if fields else ""

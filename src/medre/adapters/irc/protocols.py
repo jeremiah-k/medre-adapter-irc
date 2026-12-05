@@ -9,6 +9,7 @@ never touch each other's files.
 
 from __future__ import annotations
 
+import asyncio
 import math
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +19,7 @@ __all__ = [
     "InboundLine",
     "IrcConnection",
     "OutboundLine",
+    "SendCancelled",
     "validate_stop_timeout",
 ]
 
@@ -33,13 +35,14 @@ class InboundLine:
 
     ``own`` marks a line whose source is this adapter's active nickname —
     the session must never admit it (the bridge never relays its own lines).
-    ``action`` marks a CTCP ``ACTION`` payload; the first release does not
-    relay actions, so the session drops it and counts it as filtered input.
+    ``action`` marks a CTCP payload (including ``ACTION``); the first release
+    does not relay CTCP, so the session drops it and counts it as filtered input.
     ``timestamp`` is the ``server-time`` tag value when it parses as a
     timezone-aware ISO 8601 timestamp. A missing, unparsable or naive tag
     is never allowed to lose the line: the client reports it with
-    ``invalid_time_tag`` set and ``timestamp`` None, the session counts it
-    in ``diagnostics()`` and falls back to its own clock for admission.
+    ``timestamp`` None and falls back to the context clock for admission.
+    Only a present but unusable tag sets ``invalid_time_tag`` and increments
+    the diagnostic counter.
     """
 
     channel: str
@@ -69,6 +72,14 @@ class OutboundLine:
 
     target: str
     text: str
+
+
+class SendCancelled(asyncio.CancelledError):
+    """Cancellation after the line reached the native transport."""
+
+    def __init__(self, msgid: str | None) -> None:
+        super().__init__("IRC delivery cancelled after local handoff")
+        self.msgid = msgid
 
 
 @runtime_checkable
@@ -102,6 +113,11 @@ class IrcConnection(Protocol):
     async def close(self) -> None: ...
 
     async def send(self, line: OutboundLine) -> str | None: ...
+
+    @property
+    def ready(self) -> bool:
+        """Authenticated and joined to at least one allowed channel."""
+        ...
 
     @property
     def healthy(self) -> bool:

@@ -12,7 +12,7 @@ pydle ping-pongs aborts with the server, pydle's own reconnect is disabled
 because the session owns replacement, and the read loop plus per-message
 handlers are tracked so :meth:`close` leaves no task behind, and close()
 absorbs every way a server can tear the connection down while it is
-closing — a socket that is gone in an ugly way IS a successful close.
+closing. Cleanup completion remains distinct from closing admission.
 """
 
 from __future__ import annotations
@@ -24,9 +24,11 @@ import logging
 import socket
 import ssl
 from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from uuid import uuid4
 
 import pydle
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
@@ -36,8 +38,8 @@ from pydle.features import rfc1459
 from pydle.features.ircv3 import cap as _cap
 from pydle.features.ircv3.sasl import EMPTY_MESSAGE, RESPONSE_LIMIT
 
-from .config import IrcConfig, channel_key
-from .protocols import InboundLine, OutboundLine
+from .config import IrcConfig, channel_key, parse_address
+from .protocols import InboundLine, OutboundLine, SendCancelled
 
 __all__ = ["IrcClient"]
 
@@ -98,18 +100,9 @@ def _parse_time_tag(value: object) -> datetime | None:
 
 def _tag_str(value: object) -> str | None:
     """Coerce a decoded tag value to a string; valueless tags become None."""
-    if isinstance(value, str) and value:
+    if isinstance(value, str) and value.strip():
         return value
     return None
-
-
-def _is_action(text: str) -> bool:
-    """Whether a PRIVMSG body is a CTCP ``ACTION`` (``/me``) payload."""
-    return (
-        text.startswith("\x01")
-        and text.endswith("\x01")
-        and text[1:-1].upper().startswith("ACTION ")
-    )
 
 
 @dataclass
@@ -118,7 +111,30 @@ class _PendingEcho:
 
     channel_key: str
     text: str
-    future: asyncio.Future
+    future: asyncio.Future[str | None]
+    token: str
+    written: bool = False
+
+
+_ACTIVE_WRITE: ContextVar[_PendingEcho | None] = ContextVar(
+    "irc_active_write", default=None
+)
+
+
+class _SafeSdkLogger(logging.LoggerAdapter):
+    """Render SDK diagnostics through the owning connection, without tracebacks."""
+
+    def __init__(self, base: logging.Logger, sanitize: Callable[[str], str]) -> None:
+        super().__init__(base, {})
+        self._sanitize = sanitize
+
+    def log(self, level, msg, *args, **kwargs):
+        if self.isEnabledFor(level):
+            message = str(msg) % args if args else str(msg)
+            if kwargs.pop("exc_info", None):
+                message += " (SDK exception details omitted)"
+            kwargs.pop("stack_info", None)
+            self.logger.log(level, self._sanitize(message), **kwargs)
 
 
 class _MedreConnection(Connection):
@@ -132,6 +148,25 @@ class _MedreConnection(Connection):
     ) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self._context_factory = context_factory
+        self.retired_writer: asyncio.StreamWriter | None = None
+
+    async def disconnect(self):
+        if self.writer is not None:
+            self.retired_writer = self.writer
+        await super().disconnect()
+
+    async def send(self, data):
+        """Record the application handoff before the cancellable drain."""
+        pending = _ACTIVE_WRITE.get()
+        command = data.partition(b" ")[2] if data.startswith(b"@") else data
+        if pending is None or not command.startswith(b"PRIVMSG "):
+            await super().send(data)
+            return
+        # The pinned SDK writes synchronously and then awaits StreamWriter.drain.
+        # Preserve that boundary instead of treating drain failure as no write.
+        self.writer.write(data)
+        pending.written = True
+        await self.writer.drain()
 
     def create_tls_context(self) -> ssl.SSLContext:
         if self._context_factory is not None:
@@ -168,6 +203,20 @@ class _MedreClient(pydle.Client):
         self._medre: IrcClient | None = None
         self._raw_tasks: set[asyncio.Task] = set()
         self._read_task: asyncio.Task | None = None
+
+    @property
+    def logger(self):
+        return self._safe_logger
+
+    @logger.setter
+    def logger(self, value):
+        # pydle replaces its logger on registration. Wrap each assignment,
+        # without mutating shared loggers or retaining secrets globally.
+        self._safe_logger = _SafeSdkLogger(value, self._sanitize_log)
+
+    def _sanitize_log(self, text: str) -> str:
+        owner = getattr(self, "_medre", None)
+        return owner._sanitize(text) if owner is not None else text
 
     # -- TLS seam ----------------------------------------------------------
 
@@ -232,6 +281,12 @@ class _MedreClient(pydle.Client):
             ">> %s",
             self._redact_outgoing(input.decode(self.encoding, errors="replace")),
         )
+        if (
+            _ACTIVE_WRITE.get() is not None
+            and self._medre is not None
+            and not self._medre.healthy
+        ):
+            raise AdapterSendError("IRC connection is not available for sending")
         try:
             await self.connection.send(input)
         except asyncio.TimeoutError:
@@ -244,7 +299,13 @@ class _MedreClient(pydle.Client):
     async def handle_forever(self):
         """Record the read-loop task so close() can await its exit."""
         self._read_task = asyncio.current_task()
-        await super().handle_forever()
+        try:
+            await super().handle_forever()
+        except Exception as exc:
+            logger.debug("IRC read loop ended with %s", type(exc).__name__)
+        finally:
+            if self._medre is not None:
+                self._medre._on_socket_gone()
 
     async def on_raw(self, message):
         """Track the per-message task, decode MEDRE facts, then dispatch."""
@@ -252,10 +313,14 @@ class _MedreClient(pydle.Client):
         assert task is not None and self._medre is not None
         self._raw_tasks.add(task)
         try:
+            if self._medre._closed or self._medre._closed_event.is_set():
+                return
             try:
                 await self._medre._on_raw_message(message)
-            except Exception:
-                logger.exception("Failed to process inbound IRC line.")
+            except Exception as exc:
+                logger.warning(
+                    "Failed to process inbound IRC line: %s", type(exc).__name__
+                )
             await super().on_raw(message)
         finally:
             self._raw_tasks.discard(task)
@@ -278,6 +343,7 @@ class _MedreClient(pydle.Client):
         for everything supported, or one CAP END, never an early one. A
         single-line listing (no ``*`` anywhere) evaluates directly.
         """
+        assert self._medre is not None
         pending = self._medre._cap_ls_pending
         if params and params[0] == "*":
             pending.append(params[1] if len(params) > 1 else "")
@@ -287,7 +353,33 @@ class _MedreClient(pydle.Client):
             union = " ".join(pending)
             pending.clear()
             params = [union]
+        names = {
+            item.split("=", 1)[0].lstrip("-~=")
+            for item in (params[0] if params else "").split()
+        }
+        if (
+            self._medre._sasl_configured
+            and not self._medre._sasl_authenticated
+            and "sasl" not in names
+        ):
+            await self._medre._fail_open(
+                AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
+            )
+            return
         await super().on_raw_cap_ls(params)
+
+    async def on_raw_cap_nak(self, params):
+        assert self._medre is not None
+        names = {
+            item.lstrip("-~=").split("=", 1)[0]
+            for item in (params[0] if params else "").split()
+        }
+        if "sasl" in names and not self._medre._sasl_authenticated:
+            await self._medre._fail_open(
+                AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
+            )
+            return
+        await super().on_raw_cap_nak(params)
 
     async def on_capability_server_time_available(self, value):
         """pydle 1.2.0 never requests server-time on its own (K B.5)."""
@@ -330,6 +422,20 @@ class _MedreClient(pydle.Client):
         # A chunked challenge continues; the adapter-owned SASL deadline
         # covers a stalled exchange (pydle's own timer is broken, K B.4).
 
+    async def on_raw_903(self, message):
+        assert self._medre is not None
+        if not self._medre._sasl_failure_seen:
+            self._medre._sasl_authenticated = True
+        await super().on_raw_903(message)
+
+    async def on_raw_906(self, message):
+        assert self._medre is not None
+        await self._medre._on_sasl_failure()
+
+    async def on_raw_907(self, message):
+        assert self._medre is not None
+        await self._medre._on_sasl_failure()
+
     async def on_raw_904(self, message):
         """Short-circuit the 904 retry loop (K R1)."""
         assert self._medre is not None
@@ -349,6 +455,18 @@ class _MedreClient(pydle.Client):
     async def _rename_user(self, user, new):
         """Skip AccountSupport's WHOIS-per-rename (second amplification site)."""
         await rfc1459.RFC1459Support._rename_user(self, user, new)
+
+    async def on_raw_005(self, message):
+        assert self._medre is not None
+        for item in message.params[1:]:
+            name, _, value = item.partition("=")
+            if name.upper() == "CASEMAPPING" and value.lower() != "rfc1459":
+                wording = "IRC network must use RFC1459 CASEMAPPING"
+                await self._medre._fail_open(
+                    AdapterPermanentError(wording), log=wording
+                )
+                return
+        await super().on_raw_005(message)
 
     async def on_raw_433(self, message):
         """Surface nickname exhaustion instead of pydle's underscore cycle.
@@ -372,20 +490,30 @@ class _MedreClient(pydle.Client):
     async def on_join(self, channel, user):
         await super().on_join(channel, user)
         assert self._medre is not None
-        if self.is_same_nick(user, self.nickname):
+        if channel_key(user) == channel_key(self.nickname):
             self._medre._on_own_join(channel)
 
     async def on_kick(self, channel, target, by, reason=None):
         await super().on_kick(channel, target, by, reason)
         assert self._medre is not None
-        if self.is_same_nick(target, self.nickname):
+        if channel_key(target) == channel_key(self.nickname):
             self._medre._on_own_kick(channel, by, reason)
+
+    async def on_part(self, channel, user, message=None):
+        await super().on_part(channel, user, message)
+        if channel_key(user) == channel_key(self.nickname):
+            assert self._medre is not None
+            self._medre._joined.discard(channel_key(channel))
 
     async def on_raw_471(self, message):
         assert self._medre is not None
         self._medre._on_join_refusal(message.params)
 
     async def on_raw_473(self, message):
+        assert self._medre is not None
+        self._medre._on_join_refusal(message.params)
+
+    async def on_raw_474(self, message):
         assert self._medre is not None
         self._medre._on_join_refusal(message.params)
 
@@ -412,7 +540,10 @@ class _MedreClient(pydle.Client):
         """
         params = getattr(message, "params", None) or ()
         reason = " ".join(str(part) for part in params) or "unknown reason"
-        logger.warning("IRC server is closing the connection: %s", reason)
+        assert self._medre is not None
+        logger.warning(
+            "IRC server is closing the connection: %s", self._medre._sanitize(reason)
+        )
         await self.disconnect(expected=False)
 
     async def on_raw_221(self, message):
@@ -488,12 +619,17 @@ class IrcClient:
 
         # Adapter-owned state; deliberately not in pydle's reset path.
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
+        self._quit_attempted = False
+        self._retiring_writer: asyncio.StreamWriter | None = None
         self._closed_event = asyncio.Event()
         self._failure: AdapterSendError | None = None
         self._open_future: asyncio.Future | None = None
         self._open_task: asyncio.Task | None = None
         self._open_succeeded = False
         self._sasl_failure_seen = False
+        self._sasl_authenticated = False
+        self._send_lock = asyncio.Lock()
         self._pending_echoes: list[_PendingEcho] = []
         self._joined: set[str] = set()
         self._refused: set[str] = set()
@@ -502,23 +638,57 @@ class IrcClient:
         # Fragments of an in-flight 302 CAP LS listing (see on_raw_cap_ls).
         self._cap_ls_pending: list[str] = []
 
+    def _sanitize(self, text: str) -> str:
+        password = self._config.sasl_password
+        username = self._config.sasl_username
+        if not password:
+            return text.replace("\r", " ").replace("\n", " ").replace("\x00", "")
+        values = {password, repr(password)[1:-1]}
+        for material in (
+            password,
+            f"\x00{username}\x00{password}",
+            f"{username}\x00{username}\x00{password}",
+        ):
+            values.add(base64.b64encode(material.encode("utf-8")).decode("ascii"))
+        for value in sorted(values, key=len, reverse=True):
+            if value:
+                text = text.replace(value, "[redacted]")
+        return text.replace("\r", " ").replace("\n", " ").replace("\x00", "")
+
     def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task:
         """Track a background task so close() can leave no task behind."""
         task = asyncio.get_running_loop().create_task(coroutine)
         self._background.add(task)
-        task.add_done_callback(self._background.discard)
+
+        def settled(done: asyncio.Task) -> None:
+            self._background.discard(done)
+            if not done.cancelled():
+                exc = done.exception()
+                if exc is not None:
+                    logger.warning("IRC background task failed: %s", type(exc).__name__)
+
+        task.add_done_callback(settled)
         return task
 
     # -- seam surface ------------------------------------------------------
 
     @property
+    def ready(self) -> bool:
+        """Authenticated registration with at least one joined channel."""
+        return bool(
+            not self._closed
+            and not self._closed_event.is_set()
+            and self._failure is None
+            and self._open_succeeded
+            and self._client.connected
+            and self._client.registered
+            and self._joined & self._allowed_keys
+        )
+
+    @property
     def healthy(self) -> bool:
         """Registered, joined to every allowed channel, and still connected."""
-        if self._closed or self._failure is not None or not self._open_succeeded:
-            return False
-        if not self._client.connected or not self._client.registered:
-            return False
-        return self._joined >= self._allowed_keys
+        return self.ready and self._joined >= self._allowed_keys
 
     @property
     def failed(self) -> bool:
@@ -571,135 +741,204 @@ class IrcClient:
                     pass
                 raise
             await asyncio.wait_for(self._open_future, self._remaining(deadline))
-        except asyncio.TimeoutError as exc:
+        except asyncio.TimeoutError:
             await self._abort_open(
                 "IRC connection did not finish registering in time", transient=True
             )
             raise AdapterSendError(
                 "IRC connection timed out before registration completed"
-            ) from exc
+            ) from None
         except asyncio.CancelledError:
-            if self._closed and self._open_task is connect_task:
+            current = asyncio.current_task()
+            if (
+                self._closed
+                and connect_task.cancelled()
+                and current is not None
+                and not current.cancelling()
+            ):
                 # close() released the in-flight handshake; surface the
                 # typed outcome to the caller, never a bare cancellation.
-                await self._abort_open(
-                    "IRC connection open was cancelled", transient=True
-                )
                 raise AdapterSendError("IRC connection open was cancelled") from None
-            await self._abort_open("IRC connection open was cancelled", transient=True)
+            await self.close()
             raise
-        except ssl.SSLCertVerificationError as exc:
+        except ssl.SSLCertVerificationError:
             await self._abort_open(_TLS_WORDING, transient=False)
-            raise AdapterPermanentError(_TLS_WORDING) from exc
+            raise AdapterPermanentError(_TLS_WORDING) from None
         except ssl.SSLError as exc:
-            await self._abort_open(f"IRC TLS handshake failed: {exc}", transient=True)
-            raise AdapterSendError(f"IRC TLS handshake failed: {exc}") from exc
-        except (ConnectionRefusedError, socket.gaierror, TimeoutError, OSError) as exc:
-            detail = f"IRC connection failed: {exc}"
+            detail = f"IRC TLS handshake failed: {type(exc).__name__}"
             await self._abort_open(detail, transient=True)
-            raise AdapterSendError(detail) from exc
+            raise AdapterSendError(detail) from None
+        except (ConnectionRefusedError, socket.gaierror, TimeoutError, OSError) as exc:
+            detail = f"IRC connection failed: {type(exc).__name__}"
+            await self._abort_open(detail, transient=True)
+            raise AdapterSendError(detail) from None
         except AdapterSendError:
+            await self.close()
             raise
+        finally:
+            if not self._open_future.done():
+                self._open_future.cancel()
+            elif not self._open_future.cancelled():
+                self._open_future.exception()
 
     async def wait_closed(self) -> None:
         """Resolve exactly once, when the socket is gone."""
         await self._closed_event.wait()
 
     async def close(self) -> None:
-        """QUIT and tear everything down; idempotent; no task left behind."""
-        if self._closed:
-            return
+        """Fence new work and await the one owned native cleanup task."""
         self._closed = True
+        if self._close_task is None or (
+            self._close_task.done() and (
+                self._close_task.cancelled() or self._close_task.exception() is not None
+            )
+        ):
+            self._close_task = asyncio.create_task(
+                self._close(), name="irc-client-close"
+            )
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
+        connect_task = self._open_task
+        if connect_task is not None and not connect_task.done():
+            connect_task.cancel()
+            await asyncio.gather(connect_task, return_exceptions=True)
+        client = self._client
+        if self._retiring_writer is None and client.connection is not None:
+            self._retiring_writer = (
+                client.connection.writer or getattr(client.connection, "retired_writer", None)
+            )
         try:
-            connect_task = self._open_task
-            if connect_task is not None and not connect_task.done():
-                # A TCP/TLS handshake in flight holds the transport inside
-                # the SDK's connect coroutine, unreachable from here;
-                # cancellation is the only way to release it, and the
-                # unwinding connect closes the socket.
-                connect_task.cancel()
-                try:
-                    await connect_task
-                except BaseException:
-                    pass
-            client = self._client
-            if client.connected:
+            if client.connected and client.registered and not self._quit_attempted:
+                self._quit_attempted = True
                 try:
                     await client.quit()
-                except (AttributeError, asyncio.TimeoutError, OSError) as exc:
-                    # The socket died under the QUIT (SSL teardown, RST,
-                    # dead pipe): a connection that is gone in an ugly way
-                    # IS a successful close. The disconnect below finishes
-                    # the local teardown; the class is logged, never the
-                    # payload.
+                except (AttributeError, TimeoutError, OSError) as exc:
                     logger.debug(
-                        "IRC QUIT during close hit a dead socket: %s",
-                        type(exc).__name__,
+                        "IRC QUIT during close hit a dead socket: %s", type(exc).__name__
                     )
-                    await self._disconnect_quietly(client)
-            elif client.connection is not None:
+            if client.connection is not None:
                 await self._disconnect_quietly(client)
             await self._cancel_background()
             await self._await_read_loop()
             await self._drain_raw_tasks()
+            writer = self._retiring_writer
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError as exc:
+                    if not writer.is_closing():
+                        raise
+                    logger.debug(
+                        "IRC socket ended during close with %s", type(exc).__name__
+                    )
+                self._retiring_writer = None
         finally:
-            for pending in self._pending_echoes:
-                if not pending.future.done():
-                    pending.future.set_result(None)
-            self._pending_echoes.clear()
-            self._closed_event.set()
+            self._on_socket_gone()
 
     async def send(self, line: OutboundLine) -> str | None:
-        """Write exactly one PRIVMSG; return the echo ``msgid`` or None.
-
-        The body must already be one safe line (the renderer flattens line
-        breaks); any CR, LF or NUL still reaching this point is refused
-        before any write, never rewritten. The echo must be observed inside
-        ``echo_window_seconds``; a missing echo returns None after the
-        write and never invents an identity.
-        """
-        if self._closed or not self._client.connected or not self._open_succeeded:
-            raise AdapterSendError("IRC connection is not available for sending")
+        """Write one line; only a correlated echo can confirm its identity."""
+        try:
+            target = parse_address(line.target)
+        except ValueError:
+            raise AdapterPermanentError(
+                "IRC destination must be a configured channel"
+            ) from None
+        if target not in self._config.channels:
+            raise AdapterPermanentError("IRC destination must be a configured channel")
         text = line.text
         if any(character in text for character in ("\r", "\n", "\x00")):
-            # The renderer flattens line breaks before the byte arithmetic;
-            # anything that still carries a control character here would let
-            # a bridged message inject a second IRC command (pydle's
-            # construct raises ProtocolViolation for exactly these bytes,
-            # rfc1459 protocol.py:55), so refuse before any write.
             raise AdapterPermanentError(
                 "IRC wire line must not contain control characters"
             )
         if not text or not text.strip():
             raise AdapterPermanentError("IRC message text must not be empty")
-        wire = (f"@{CLIENT_ONLY_TAG}=1 PRIVMSG {line.target} :{text}").encode("utf-8")
+        wire = f"PRIVMSG {target} :{text}".encode("utf-8")
         if len(wire) + 2 > IRC_LINE_BYTES:
             raise AdapterPermanentError(
                 "IRC line exceeds the 512-byte wire budget; refusing to split"
             )
-        await self._respect_pace()
+        if not self.healthy:
+            raise AdapterSendError("IRC connection is not available for sending")
         loop = asyncio.get_running_loop()
-        pending = _PendingEcho(
-            channel_key=channel_key(line.target),
-            text=text,
-            future=loop.create_future(),
-        )
-        self._pending_echoes.append(pending)
+        pending: _PendingEcho | None = None
+        echo_expected = False
         try:
-            await self._client.rawmsg(
-                "PRIVMSG", line.target, text, tags={CLIENT_ONLY_TAG: "1"}
-            )
-        except (AttributeError, asyncio.TimeoutError) as exc:
-            # pydle's dead-writer AttributeError (K B.2/R3), never surfaced raw.
-            self._pending_echoes.remove(pending)
-            raise AdapterSendError("IRC connection closed during send") from exc
-        self._last_send_at = loop.time()
-        try:
-            return await asyncio.wait_for(
-                pending.future, self._config.echo_window_seconds
-            )
-        except asyncio.TimeoutError:
-            return None
+            async with asyncio.timeout(self._config.send_timeout_seconds):
+                async with self._send_lock:
+                    await self._respect_pace()
+                    if not self.healthy:
+                        raise AdapterSendError(
+                            "IRC connection is not available for sending"
+                        )
+                    token = uuid4().hex
+                    tags = None
+                    if (
+                        self._client._capabilities.get("message-tags") is True
+                        and len(wire) + len(f"@{CLIENT_ONLY_TAG}={token} ") + 2
+                        <= IRC_LINE_BYTES
+                    ):
+                        tags = {CLIENT_ONLY_TAG: token}
+                    pending = _PendingEcho(
+                        channel_key(target), text, loop.create_future(), token if tags else ""
+                    )
+                    echo_expected = bool(
+                        tags and self._client._capabilities.get("echo-message") is True
+                    )
+                    if echo_expected:
+                        self._pending_echoes.append(pending)
+                    owner = _ACTIVE_WRITE.set(pending)
+                    try:
+                        if tags:
+                            await self._client.rawmsg(
+                                "PRIVMSG", target, text, tags=tags
+                            )
+                        else:
+                            await self._client.rawmsg("PRIVMSG", target, text)
+                    finally:
+                        _ACTIVE_WRITE.reset(owner)
+                        if pending.written:
+                            self._last_send_at = loop.time()
+            assert pending is not None
+            if not pending.written:
+                raise AdapterSendError("IRC SDK returned without a transport write")
+            if not echo_expected:
+                return None
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(pending.future), self._config.echo_window_seconds
+                )
+            except TimeoutError:
+                return None
+        except asyncio.CancelledError:
+            if pending is not None and pending.written:
+                raise SendCancelled(self._echo_result(pending)) from None
+            raise
+        except (AttributeError, TimeoutError, OSError):
+            if pending is not None and pending.written:
+                # Drain failed after the transport accepted the bytes. Never
+                # retry an already handed-off line merely for lack of an echo.
+                self._on_socket_gone()
+                return self._echo_result(pending)
+            raise AdapterSendError("IRC connection closed during send") from None
+        except Exception:
+            if pending is not None and pending.written:
+                self._on_socket_gone()
+                return self._echo_result(pending)
+            raise
+        finally:
+            if pending is not None:
+                if pending in self._pending_echoes:
+                    self._pending_echoes.remove(pending)
+                if not pending.future.done():
+                    pending.future.cancel()
+
+    @staticmethod
+    def _echo_result(pending: _PendingEcho) -> str | None:
+        if pending.future.done() and not pending.future.cancelled():
+            return pending.future.result()
+        return None
 
     # -- inbound decoding --------------------------------------------------
 
@@ -708,33 +947,36 @@ class IrcClient:
 
         Only channel PRIVMSG facts in the allowed list reach ``receive``;
         own lines are marked ``own=True`` (case-mapped nickname comparison,
-        which follows nick changes) and CTCP ACTION payloads are marked
+        which follows nick changes) and CTCP payloads are marked
         ``action=True``. Tags are decoded here because pydle's convenience
         handlers carry none (K B.6).
         """
         command = getattr(message, "command", None)
         params = getattr(message, "params", None) or ()
+        if self._closed or self._closed_event.is_set() or self._failure is not None:
+            return
         if command != "PRIVMSG" or len(params) < 2:
             return
         target, text = params[0], params[1]
         key = channel_key(target)
-        if key not in self._allowed_keys:
+        if key not in self._allowed_keys or key not in self._joined:
             return
         nick, user, host = _split_source(getattr(message, "source", "") or "")
         own = bool(
             nick is not None
             and self._client.nickname
-            and self._client.is_same_nick(nick, self._client.nickname)
+            and channel_key(nick) == channel_key(self._client.nickname)
         )
         tags = dict(getattr(message, "tags", None) or {})
         msgid = _tag_str(tags.get("msgid"))
         account = _tag_str(tags.get("account"))
         raw_time = tags.get("time")
         timestamp = _parse_time_tag(raw_time)
-        invalid_time_tag = raw_time is not None and timestamp is None
-        action = _is_action(text)
+        invalid_time_tag = "time" in tags and timestamp is None
+        action = text.startswith("\x01")
+        token = _tag_str(tags.get(CLIENT_ONLY_TAG))
         if own and not action:
-            self._resolve_pending_echo(key, text, msgid)
+            self._resolve_pending_echo(key, text, msgid, token)
         if self._closed:
             return
         # The session's ingress hook is deliberately synchronous (a
@@ -769,7 +1011,6 @@ class IrcClient:
         if self._sasl_failure_seen:
             return
         self._sasl_failure_seen = True
-        await self._client._sasl_end()
         await self._fail_open(AdapterPermanentError(_SASL_WORDING), log=_SASL_WORDING)
 
     def _on_nick_exhausted(self) -> None:
@@ -779,9 +1020,9 @@ class IrcClient:
 
     async def _on_registration_complete(self) -> None:
         """on_connect (376/422): SASL check, then JOIN the allowed channels."""
-        if self._closed:
+        if self._closed or self._failure is not None:
             return
-        if self._sasl_configured and self._client._capabilities.get("sasl") is not True:
+        if self._sasl_configured and not self._sasl_authenticated:
             await self._fail_open(
                 AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
             )
@@ -794,6 +1035,8 @@ class IrcClient:
 
     def _on_own_join(self, channel: str) -> None:
         key = channel_key(channel)
+        if self._closed or self._failure is not None or key not in self._allowed_keys:
+            return
         self._joined.add(key)
         self._refused.discard(key)
         logger.info("Joined IRC channel %s", channel)
@@ -806,6 +1049,7 @@ class IrcClient:
         key = channel_key(channel)
         if key not in self._allowed_keys:
             return
+        self._joined.discard(key)
         self._refused.add(key)
         logger.warning("IRC refused the join of %s; leaving it unjoined", channel)
         self._settle_open()
@@ -816,8 +1060,8 @@ class IrcClient:
         logger.warning(
             "Kicked from %s by %s; attempting one rejoin%s",
             channel,
-            by,
-            f" ({reason})" if reason else "",
+            self._sanitize(by),
+            f" ({self._sanitize(reason)})" if reason else "",
         )
         if key in self._allowed_keys and not self._closed and self._client.connected:
             self._spawn(self._rejoin(channel))
@@ -828,8 +1072,8 @@ class IrcClient:
             await self._client.join(channel)
         except pydle.AlreadyInChannel:
             self._on_own_join(channel)
-        except Exception:
-            logger.exception("Rejoin of %s failed", channel)
+        except Exception as exc:
+            logger.warning("Rejoin of %s failed: %s", channel, type(exc).__name__)
 
     def _on_socket_gone(self) -> None:
         if (
@@ -848,16 +1092,27 @@ class IrcClient:
                 )
             self._open_future.set_exception(failure)
         self._closed_event.set()
+        for pending in self._pending_echoes:
+            if not pending.future.done():
+                pending.future.set_result(None)
 
     # -- echo correlation ---------------------------------------------------
 
-    def _resolve_pending_echo(self, key: str, text: str, msgid: str | None) -> None:
+    def _resolve_pending_echo(
+        self, key: str, text: str, msgid: str | None, token: str | None
+    ) -> None:
+        # An untagged echo may belong to an expired identical write. Never
+        # assign it to the current write on body equality alone.
+        if token is None:
+            return
         for pending in self._pending_echoes:
-            if pending.future.done():
-                continue
-            if pending.channel_key == key and pending.text == text:
+            if (
+                not pending.future.done()
+                and pending.token == token
+                and pending.channel_key == key
+                and pending.text == text
+            ):
                 pending.future.set_result(msgid)
-                self._pending_echoes.remove(pending)
                 return
 
     # -- failure and teardown plumbing --------------------------------------
@@ -876,16 +1131,25 @@ class IrcClient:
         if self._open_future is None or self._open_future.done():
             return
         if self._allowed_keys <= (self._joined | self._refused):
+            if not self._joined:
+                failure = AdapterPermanentError(
+                    "IRC server refused all configured channel joins"
+                )
+                self._failure = failure
+                self._open_future.set_exception(failure)
+                return
             self._open_succeeded = True
             self._open_future.set_result(None)
 
     async def _fail_open(self, failure: AdapterSendError, *, log: str) -> None:
         """Record *failure*, abort open() with it, and tear the socket down."""
         self._failure = failure
-        logger.error("%s", log)
-        await self._teardown()
+        logger.error("%s", self._sanitize(log))
         if self._open_future is not None and not self._open_future.done():
             self._open_future.set_exception(failure)
+        # Signal before cleanup: the session owns retirement, including a
+        # handler currently reporting this failure. Avoid self-joining it.
+        self._on_socket_gone()
 
     async def _abort_open(self, log: str, *, transient: bool) -> None:
         """Tear down after open() failed; the typed error is raised by open()."""
@@ -894,9 +1158,10 @@ class IrcClient:
             failure = AdapterPermanentError(log)
         else:
             failure = AdapterSendError(log)
-        self._failure = failure
-        logger.error("%s", log)
-        await self._teardown()
+        if self._failure is None:
+            self._failure = failure
+        logger.error("%s", self._sanitize(log))
+        await self.close()
 
     async def _await_read_loop(self) -> None:
         task = self._client._read_task
@@ -920,9 +1185,9 @@ class IrcClient:
         except asyncio.TimeoutError:
             task.cancel()
             try:
-                await task
-            except BaseException:
-                pass
+                await asyncio.gather(task, return_exceptions=True)
+            except asyncio.CancelledError:
+                raise
         except Exception as exc:
             # A server can tear the TLS session down in an ugly way right
             # after QUIT (ergo 2.7.0: APPLICATION_DATA_AFTER_CLOSE_NOTIFY
@@ -965,23 +1230,12 @@ class IrcClient:
         try:
             await client.disconnect(expected=True)
         except (AttributeError, asyncio.TimeoutError, OSError) as exc:
+            if client.connected:
+                raise
             logger.debug(
                 "IRC disconnect during close hit a dead socket: %s",
                 type(exc).__name__,
             )
-
-    async def _teardown(self) -> None:
-        """Disconnect without depending on the socket being healthy."""
-        client = self._client
-        if client.connected:
-            try:
-                await client.disconnect(expected=True)
-            except (AttributeError, asyncio.TimeoutError):
-                pass
-        await self._cancel_background()
-        await self._await_read_loop()
-        await self._drain_raw_tasks()
-        self._closed_event.set()
 
     # -- pacing --------------------------------------------------------------
 

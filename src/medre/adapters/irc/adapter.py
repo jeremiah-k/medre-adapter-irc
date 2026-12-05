@@ -21,6 +21,7 @@ from medre.core.contracts import (
     AdapterPermanentError,
     AdapterRole,
     AdapterSendError,
+    DeferredHandoffCompleted,
     DuplicateEventError,
 )
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
@@ -28,14 +29,16 @@ from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 from .config import IrcConfig, channel_key
 from .events import message_event, message_id_for
 from .profile import CAPABILITIES, VERSION
-from .protocols import InboundLine, OutboundLine, validate_stop_timeout
+from .protocols import InboundLine, OutboundLine, SendCancelled, validate_stop_timeout
 
 if TYPE_CHECKING:
     from medre.core.rendering.renderer import RenderingResult
 
     from .session import IrcSession
 
-_NO_ECHO_NOTE = "no IRC echo within the window; recipient delivery is unconfirmed"
+_NO_ECHO_NOTE = (
+    "no correlated IRC echo with a message ID; recipient delivery is unconfirmed"
+)
 
 
 def startup_reason(exc: Exception) -> str:
@@ -54,9 +57,8 @@ class IrcAdapter(AdapterContract):
     platform = "irc"
     role = AdapterRole.PRESENTATION
 
-    #: IRC timestamps are second-resolution; the stale-event guard must not
-    #: treat same-second live lines as backlog (telegram precedent).
-    _event_timestamp_granularity_us = 1_000_000
+    # IRCv3 server-time can carry fractional seconds. Preserve its precision.
+    _event_timestamp_granularity_us = 1
 
     def __init__(
         self,
@@ -72,34 +74,40 @@ class IrcAdapter(AdapterContract):
         self._session: IrcSession | None = None
         self._session_factory = session_factory
         self._accepting = False
+        self._lifetime: object | None = None
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import IrcSession
 
         if self._session is not None:
             raise RuntimeError("IRC adapter is already started")
-        if self._config.sasl_mechanism == "PLAIN":
-            if not self._config.sasl_username or not self._config.sasl_password:
-                raise RuntimeError(
-                    "IRC SASL PLAIN requires sasl_username and sasl_password"
-                )
-        elif not self._config.tls_client_cert:
-            raise RuntimeError(
-                "IRC SASL EXTERNAL requires a client certificate (tls_client_cert)"
-            )
+        self._config.validate_credentials()
         if ctx.admit_inbound is None:
             raise RuntimeError("IRC requires MEDRE durable ingress")
+        factory: Callable[..., IrcSession] = self._session_factory or IrcSession
+        lifetime = object()
+
+        async def receive(line: InboundLine) -> None:
+            if self._lifetime is lifetime:
+                await self._admit_line(line)
+
+        try:
+            session = factory(self._config, receive)
+        except Exception:
+            raise RuntimeError("IRC startup did not complete") from None
+        self._session = session
+        self._lifetime = lifetime
         self.ctx = ctx
         self._mark_started(ctx)
         self._accepting = True
-        factory: Callable[..., IrcSession] = self._session_factory or IrcSession
-        session = factory(self._config, self._admit_line)
-        self._session = session
         try:
             await session.start()
+            if self._session is not session or not self._accepting:
+                raise AdapterSendError("IRC session stopped before readiness settled")
         except (Exception, asyncio.CancelledError) as exc:
             try:
-                await self.stop(5)
+                if self._session is session:
+                    await self.stop(5)
             except Exception:
                 ctx.logger.warning("IRC startup resources did not close cleanly")
             if isinstance(exc, asyncio.CancelledError):
@@ -130,7 +138,7 @@ class IrcAdapter(AdapterContract):
                 channel=channel,
                 nick=line.nick,
                 text=line.text,
-                timestamp=timestamp,
+                timestamp=line.timestamp,
                 msgid=line.msgid,
             ),
             text=line.text,
@@ -140,7 +148,7 @@ class IrcAdapter(AdapterContract):
             user=line.user,
             host=line.host,
         )
-        provenance = "recovered" if self._is_stale_event(event) else "live"
+        provenance = "history" if self._is_stale_event(event) else "live"
         try:
             await self.admit_inbound(event, provenance)
         except DuplicateEventError:
@@ -159,6 +167,7 @@ class IrcAdapter(AdapterContract):
     async def stop(self, timeout: float = 5.0) -> None:
         validate_stop_timeout(timeout)
         self._accepting = False
+        self._lifetime = None
         session = self._session
         if session is not None:
             # Keep the session reachable when retirement reports unfinished
@@ -171,7 +180,7 @@ class IrcAdapter(AdapterContract):
 
     async def health_check(self) -> AdapterInfo:
         session = self._session
-        if not self._accepting or session is None:
+        if session is None:
             health = "unknown"
         else:
             health = await session.health()
@@ -180,9 +189,12 @@ class IrcAdapter(AdapterContract):
         )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
-        if result.target_channel is None or not self._config.is_allowed(
-            result.target_channel
-        ):
+        channel = (
+            self._configured_spelling(result.target_channel)
+            if result.target_channel is not None
+            else None
+        )
+        if channel is None:
             raise AdapterPermanentError(
                 "IRC destination must be an allowed configured channel"
             )
@@ -199,19 +211,47 @@ class IrcAdapter(AdapterContract):
         session = self._session
         if session is None or not self._accepting:
             raise AdapterSendError("IRC session is unavailable")
-        msgid = await session.send(
-            OutboundLine(target=result.target_channel, text=text)
-        )
+        ctx = self.ctx
+        try:
+            msgid = await session.send(OutboundLine(target=channel, text=text))
+        except SendCancelled as exc:
+            # Match the established adapters' exact-attempt checkpoint seam.
+            # Cancellation must still propagate to Core, but a native write
+            # already observed must not be represented as definitely unsent.
+            if (
+                ctx is not None
+                and ctx.report_delivery_feedback is not None
+                and result.attempt_provenance is not None
+            ):
+                try:
+                    async with asyncio.timeout(1.0):
+                        acknowledged = await ctx.report_delivery_feedback(
+                            DeferredHandoffCompleted(
+                                attempt_provenance=result.attempt_provenance,
+                                handoff=self._handoff(channel, exc.msgid),
+                            )
+                        )
+                    if acknowledged != "committed":
+                        ctx.logger.warning(
+                            "IRC cancelled-send checkpoint was not confirmed"
+                        )
+                except Exception:
+                    ctx.logger.warning("IRC cancelled-send checkpoint failed")
+            raise
+        return self._handoff(channel, msgid)
+
+    @staticmethod
+    def _handoff(channel: str, msgid: str | None) -> AdapterHandoffResult:
         if msgid is not None:
             return AdapterHandoffResult(
                 native_message_id=msgid,
-                native_channel_id=result.target_channel,
+                native_channel_id=channel,
                 confirmation_level="remote_service",
             )
         # The write reached the transport; a missing echo must never be
         # promoted into a failed send and a duplicate retry.
         return AdapterHandoffResult(
-            native_channel_id=result.target_channel,
+            native_channel_id=channel,
             confirmation_level="local_transport",
             note=_NO_ECHO_NOTE,
         )
@@ -227,7 +267,7 @@ class IrcAdapter(AdapterContract):
         state = counters.get("state", "unknown")
         return {
             **dict.fromkeys(sorted(COMMON_DIAGNOSTIC_KEYS)),
-            "health": state,
+            "health": counters.get("health", "unknown"),
             "mode": "live",
             "state": state,
             "dropped_inbound": counters.get("dropped_inbound", 0),

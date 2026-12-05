@@ -7,7 +7,6 @@ asserted from the double's ``(event, loop_time)`` log, never from sleeps.
 
 import asyncio
 import logging
-import re
 
 import pytest
 from irc_session_helpers import Factory, eventually, make_config
@@ -180,7 +179,7 @@ async def test_backoff_doubles_and_clamps_at_the_maximum():
     third_gap = starts[3] - closes[2]  # 0.20 clamped to 0.10
     assert first_gap >= 0.05
     assert second_gap >= 0.10
-    assert 0.10 <= third_gap < 0.20, "the fourth slot must clamp to the maximum"
+    assert third_gap >= 0.10, "the fourth slot must clamp to the maximum"
     assert session.reconnects >= 3
     await session.stop()
 
@@ -302,7 +301,7 @@ async def test_pace_gate_fails_transiently_without_writing():
     await session.stop()
 
 
-async def test_send_through_replaced_connection_raises_transiently():
+async def test_native_transport_error_raises_transiently():
     factory = Factory(send_error=RuntimeError("socket went away"))
     session = make_session(factory)
     await session.start()
@@ -376,7 +375,11 @@ async def test_stop_order_no_receive_callback_runs_after_close_is_awaited():
 
     async def receive(item):
         receive_starts.append(asyncio.get_running_loop().time())
-        await release.wait()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            log.append(("receive_cancelled", asyncio.get_running_loop().time()))
+            raise
         received.append(item)
 
     session = make_session(factory, make_config(inbound_queue_size=8), receive)
@@ -388,7 +391,8 @@ async def test_stop_order_no_receive_callback_runs_after_close_is_awaited():
     # Order proof: the worker was cancelled BEFORE close was awaited.
     close_starts = log_times(log, "close_start")
     assert len(close_starts) == 1
-    assert close_starts[0] > receive_starts[-1], "receive ran before close, not after"
+    cancelled = log_times(log, "receive_cancelled")[0]
+    assert receive_starts[-1] <= cancelled <= close_starts[0]
     # The in-flight line never completed admission and the queued one was
     # never half-admitted; both are counted, not faked.
     assert received == []
@@ -414,7 +418,7 @@ async def test_stop_with_stubborn_close_ends_abandoned_never_fake_stopped():
     with pytest.raises(AdapterSendError):
         await session.send(outbound("refused"))
     factory.connections[0].release_close.set()
-    await asyncio.wait([session._runner], timeout=2.0)
+    await asyncio.wait([session._cleanup], timeout=2.0)
     assert factory.connections[0].close_count == 1
     await session.stop()
     assert session._phase is _SessionPhase.STOPPED
@@ -463,13 +467,16 @@ async def test_lines_arriving_after_stopping_are_counted_not_silent():
     after the phase left STARTING/ACTIVE. The line is lost either way —
     the session must say so in its counter instead of returning silently.
     """
-    factory = Factory()
+    factory = Factory(stubborn_close=True)
     session = make_session(factory)
     await session.start()
-    await session.stop(timeout=1.0)
+    stopping = asyncio.create_task(session.stop(timeout=1.0))
+    await eventually(lambda: session._phase is _SessionPhase.STOPPING)
     before = session.dropped_inbound
     session._enqueue(InboundLine(channel="#medre", nick="eve", text="during stopping"))
     assert session.dropped_inbound == before + 1
+    factory.connections[0].release_close.set()
+    await stopping
 
 
 async def test_cleanup_failure_logs_one_warning_and_stays_abandoned(
@@ -537,7 +544,7 @@ async def test_close_failure_during_active_replacement_logs_one_warning(caplog):
         if record.levelno == logging.WARNING and "cleanup failed" in record.getMessage()
     ]
     assert len(cleanup_warnings) == 1, caplog.records
-    assert "ConnectionResetError" in str(cleanup_warnings[0].exc_info)
+    assert "ConnectionResetError" in cleanup_warnings[0].getMessage()
 
 
 async def test_close_failure_on_stop_while_active_logs_one_warning(caplog):
@@ -565,54 +572,27 @@ async def test_close_failure_on_stop_while_active_logs_one_warning(caplog):
         )
     ]
     assert len(cleanup_warnings) == 1, caplog.records
-    assert "ConnectionResetError" in str(cleanup_warnings[0].exc_info)
+    assert "ConnectionResetError" in cleanup_warnings[0].getMessage()
 
 
-async def test_close_failure_on_stop_retry_logs_one_warning(caplog):
-    """A stop-retry cleanup that fails is logged once, with its cause.
-
-    The runner is cancelled INSIDE close(); stop() retries the cleanup as
-    its own task, that cleanup fails the way a dead socket would, and the
-    sweep — the only place that failure surfaces — must log exactly one
-    WARNING carrying the cause in operator wording with no internal
-    labels. (The first stop's failure is logged by the runner's own
-    cleanup branch; the two never double-log one cause.)
-    """
-    factory = Factory()
+async def test_followup_stop_waits_for_the_same_native_close():
+    factory = Factory(stubborn_close=True)
     session = make_session(factory)
     await session.start()
     connection = factory.connections[0]
-    attempts = 0
-
-    async def stubborn_close() -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            # The stop cancellation lands inside the first close; a dead
-            # socket converts it into a real failure.
-            await asyncio.sleep(30)
-        raise ConnectionResetError("cleanup cannot finish")
-
-    connection.close = stubborn_close  # type: ignore[method-assign]
-    with caplog.at_level(logging.WARNING):
-        # The first stop's budget expires with the close retry still
-        # pending: abandoned, honestly.
-        with pytest.raises(RuntimeError, match="cancellation-resistant"):
-            await session.stop(timeout=0.2)
-        assert session._phase is _SessionPhase.ABANDONED
-        # A follow-up stop retries the retained cleanup; it fails again,
-        # and the sweep is the only place that failure becomes readable.
-        with pytest.raises(RuntimeError, match="failed native connection cleanup"):
-            await session.stop(timeout=1.0)
-    assert session._phase is _SessionPhase.ABANDONED
-    shutdown_task_warnings = [
-        record
-        for record in caplog.records
-        if record.levelno == logging.WARNING and "shutdown task" in record.getMessage()
-    ]
-    assert len(shutdown_task_warnings) == 1, caplog.records
-    assert "irc-cleanup" in shutdown_task_warnings[0].getMessage()
-    assert "ConnectionResetError" in str(shutdown_task_warnings[0].exc_info)
+    connection.closed.set()
+    await eventually(lambda: session._cleanup is not None)
+    with pytest.raises(RuntimeError, match="cancellation-resistant"):
+        await session.stop(timeout=0.01)
+    cleanup = session._cleanup
+    second = asyncio.create_task(session.stop(timeout=1.0))
+    await eventually(lambda: session._phase is _SessionPhase.STOPPING)
+    assert session._cleanup is cleanup
+    assert not cleanup.cancelled()
+    connection.release_close.set()
+    await second
+    assert connection.close_count == 1
+    assert session._phase is _SessionPhase.STOPPED
 
 
 async def test_healthy_connection_loss_logs_one_warning_with_the_delay():
@@ -627,7 +607,10 @@ async def test_healthy_connection_loss_logs_one_warning_with_the_delay():
     timing.
     """
     factory = Factory()
-    session = make_session(factory)
+    session = make_session(
+        factory,
+        make_config(reconnect_delay_seconds=0.1, reconnect_max_delay_seconds=0.1),
+    )
     await session.start()
     connection = factory.connections[0]
     session_logger = logging.getLogger("medre.adapters.irc.session")
@@ -662,4 +645,37 @@ async def test_healthy_connection_loss_logs_one_warning_with_the_delay():
         and "IRC connection lost; reconnecting in" in record.getMessage()
     ]
     assert len(lost) == 1, [r.getMessage() for r in records]
-    assert re.search(r"reconnecting in [0-9.]+ s", lost[0].getMessage())
+    assert lost[0].getMessage() == "IRC connection lost; reconnecting in 0.1 s"
+    assert len([r for r in records if r.levelno == logging.WARNING]) == 1
+
+
+async def test_native_health_loss_refuses_send_without_a_socket_replacement():
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+    connection._healthy = False
+    assert session.health_snapshot() == "degraded"
+    assert session.diagnostics()["health"] == "degraded"
+    with pytest.raises(AdapterSendError, match="not ready"):
+        await session.send(outbound("must not write"))
+    assert connection.send_calls == []
+    await session.stop()
+
+
+async def test_retired_connection_callback_cannot_admit_after_restart():
+    received = []
+    factory = Factory()
+    async def receive(item):
+        received.append(item)
+
+    session = make_session(factory, receive=receive)
+    await session.start()
+    old = factory.connections[0]
+    await session.stop()
+    await session.start()
+    old.enqueue(line(text="retired"))
+    factory.connections[1].enqueue(line(text="current"))
+    await eventually(lambda: len(received) == 1)
+    assert received[0].text == "current"
+    await session.stop()

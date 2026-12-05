@@ -61,6 +61,9 @@ class _SessionConnection(Protocol):
     async def send(self, line: OutboundLine) -> str | None: ...
 
     @property
+    def ready(self) -> bool: ...
+
+    @property
     def healthy(self) -> bool: ...
 
     @property
@@ -85,12 +88,13 @@ class IrcSession:
     * ``send`` is only called while the connection is ``healthy``; lines are
       paced at least ``send_pace_seconds`` apart, and the byte budget the
       renderer promised is re-checked per target before any write.
-    * ``close`` is awaited exactly once per connection within the stop
-      deadline; the session never abandons a connection silently.
+    * One owned ``close`` task runs per connection; a timed-out stop
+      retains it for later callers. A failed close can be retried.
 
     Client → session obligations (what the session relies on):
 
-    * ``open`` either reaches registered-and-joined or raises; it never
+    * ``open`` either reaches authenticated membership of at least one
+      configured channel (``ready``) or raises; it never
       leaves a half-negotiated connection that later becomes usable.
     * ``wait_closed`` resolves exactly once per connection when the socket
       is gone, and ``receive`` is not called after it resolves.
@@ -126,8 +130,11 @@ class IrcSession:
         self._stop_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._next_send_at = 0.0
-        self._backoff_attempt = 0
+        self._backoff_delay = config.reconnect_delay_seconds
         self._terminal_permanent = False
+        self._cleanup: asyncio.Task[None] | None = None
+        self._stop_requested = False
+        self._connection_token: object | None = None
         self.dropped_inbound = 0
         self.failed_inbound = 0
         self.filtered_inbound = 0
@@ -161,7 +168,8 @@ class IrcSession:
     async def start(self) -> None:
         """Reach the first registered-and-joined connection, or fail.
 
-        Bounded by ``connect_timeout_seconds``. Raises
+        Readiness is bounded by ``connect_timeout_seconds``; failed startup
+        has a separate five-second cleanup allowance. Raises
         ``AdapterSendError`` for transport timeouts (retryable across
         reconnects) and ``AdapterPermanentError`` for authentication and
         configuration failures that cannot self-correct.
@@ -176,24 +184,36 @@ class IrcSession:
         self._transition(_SessionPhase.STARTING)
         self._set_state("starting")
         self._terminal_permanent = False
-        self._ready = asyncio.get_running_loop().create_future()
+        self._stop_requested = False
+        self._next_send_at = 0.0
+        self._backoff_delay = self.config.reconnect_delay_seconds
+        ready = asyncio.get_running_loop().create_future()
+        self._ready = ready
         self._worker = asyncio.create_task(self._consume(), name="irc-ingress")
         self._runner = asyncio.create_task(self._run(), name="irc-reconnect")
         try:
             await asyncio.wait_for(
-                asyncio.shield(self._ready), self.config.connect_timeout_seconds
+                asyncio.shield(ready), self.config.connect_timeout_seconds
             )
-            if not self._starting():
+            if (
+                self._ready is not ready
+                or not self._starting()
+                or self._connection is None
+                or not self._connection.ready
+            ):
                 raise AdapterSendError("IRC session stopped before readiness settled")
             self._transition(_SessionPhase.ACTIVE)
         except TimeoutError:
-            await self.stop()
+            try:
+                await self._stop_owned(5.0, ready)
+            except Exception:
+                _logger.warning("IRC startup cleanup retains unfinished native work")
             raise AdapterSendError(
                 "Timed out waiting for IRC registration and channel joins"
             ) from None
         except BaseException:
             try:
-                await self.stop()
+                await self._stop_owned(5.0, ready)
             except Exception:
                 _logger.warning("IRC startup cleanup retains unfinished native work")
             raise
@@ -251,6 +271,14 @@ class IrcSession:
                 self._transition(_SessionPhase.ABANDONED)
                 self._set_state("failed")
             raise
+        except Exception as exc:
+            if self._phase is not _SessionPhase.ABANDONED:
+                self._set_state("failed")
+                _logger.warning("IRC reconnect owner ended: %s", type(exc).__name__)
+                if self._ready is not None and not self._ready.done():
+                    self._ready.set_exception(
+                        AdapterSendError("IRC connection setup failed")
+                    )
 
     async def _run_connections(self) -> None:
         """Own connection replacement with bounded exponential backoff."""
@@ -261,20 +289,30 @@ class IrcSession:
             from .client import IrcClient
 
             factory = IrcClient
-        lost = False
         while True:
+            lost = False
             connection: _SessionConnection | None = None
+            token = object()
+            self._connection_token = token
+
+            def enqueue(line: InboundLine, owner: object = token) -> None:
+                if self._connection_token is owner:
+                    self._enqueue(line)
+                else:
+                    self.dropped_inbound += 1
+
             try:
-                connection = factory(self.config, self._enqueue)
+                connection = factory(self.config, enqueue)
                 self._connection = connection
                 await asyncio.wait_for(
                     connection.open(), self.config.connect_timeout_seconds
                 )
-                lost = False
-                self._backoff_attempt = 0
+                if not connection.ready:
+                    raise AdapterSendError("IRC connection lost before readiness")
+                self._backoff_delay = self.config.reconnect_delay_seconds
                 if not self._accepting:
                     return
-                self._set_state("healthy")
+                self._set_state("healthy" if connection.healthy else "degraded")
                 if self._ready is not None and not self._ready.done():
                     self._ready.set_result(None)
                 await connection.wait_closed()
@@ -316,15 +354,9 @@ class IrcSession:
             finally:
                 if connection is not None:
                     try:
-                        await self._close_connection(connection)
-                    except Exception as exc:
+                        await self._close_owned(connection)
+                    except Exception:
                         # Failed cleanup cannot authorize a replacement connection.
-                        # An operator must be able to read WHY a stop failed.
-                        _logger.warning(
-                            "IRC native connection cleanup failed: %s",
-                            exc,
-                            exc_info=exc,
-                        )
                         if self._phase not in (
                             _SessionPhase.STOPPING,
                             _SessionPhase.ABANDONED,
@@ -341,11 +373,10 @@ class IrcSession:
             if not self._accepting:
                 return
             self.reconnects += 1
-            delay = min(
-                self.config.reconnect_delay_seconds * (2**self._backoff_attempt),
-                self.config.reconnect_max_delay_seconds,
+            delay = self._backoff_delay
+            self._backoff_delay = min(
+                delay * 2, self.config.reconnect_max_delay_seconds
             )
-            self._backoff_attempt += 1
             self._set_state("degraded")
             if lost:
                 # A registered-and-joined connection came back from
@@ -358,9 +389,28 @@ class IrcSession:
 
     async def _close_connection(self, connection: _SessionConnection) -> None:
         """Release the native connection only after its cleanup succeeds."""
-        await connection.close()
+        try:
+            await connection.close()
+        except Exception as exc:
+            _logger.warning(
+                "IRC native connection cleanup failed: %s", type(exc).__name__
+            )
+            raise
         if self._connection is connection:
             self._connection = None
+            self._connection_token = None
+
+    async def _close_owned(self, connection: _SessionConnection) -> None:
+        """Retain the native close independently of the reconnect runner."""
+        self._connection_token = None
+        if self._cleanup is None:
+            self._cleanup = asyncio.create_task(
+                self._close_connection(connection), name="irc-cleanup"
+            )
+        task = self._cleanup
+        await asyncio.shield(task)
+        if self._cleanup is task:
+            self._cleanup = None
 
     async def send(self, line: OutboundLine) -> str | None:
         """Write one paced PRIVMSG through the current connection.
@@ -370,7 +420,12 @@ class IrcSession:
         the echo ``msgid`` or ``None``.
         """
         connection = self._connection
-        if not self._accepting or self.state != "healthy" or connection is None:
+        if (
+            self._phase is not _SessionPhase.ACTIVE
+            or connection is None
+            or self._connection_token is None
+            or not connection.healthy
+        ):
             raise AdapterSendError("IRC session is not ready")
         text = line.text
         budget = min(self.config.max_text_bytes, _TEXT_BYTES_LIMIT)
@@ -390,17 +445,23 @@ class IrcSession:
                     now = loop.time()
                     if self._next_send_at > now:
                         await asyncio.sleep(self._next_send_at - now)
+                    if (
+                        self._phase is not _SessionPhase.ACTIVE
+                        or connection is not self._connection
+                        or not connection.healthy
+                    ):
+                        raise AdapterSendError("IRC session is not ready")
+                    self._next_send_at = loop.time() + self.config.send_pace_seconds
         except TimeoutError:
             raise AdapterSendError(
                 "IRC send pace slot was not available inside send_timeout_seconds"
             ) from None
         if (
-            not self._accepting
-            or self.state != "healthy"
+            self._phase is not _SessionPhase.ACTIVE
             or connection is not self._connection
+            or not connection.healthy
         ):
             raise AdapterSendError("IRC session is not ready")
-        self._next_send_at = loop.time() + self.config.send_pace_seconds
         try:
             return await connection.send(line)
         except AdapterPermanentError:
@@ -412,16 +473,12 @@ class IrcSession:
             raise AdapterSendError("IRC transport write failed") from None
 
     async def stop(self, timeout: float = 5.0) -> None:
-        """Retire the session within *timeout* seconds.
+        """Retire the session, retaining unfinished cleanup for later stops."""
+        await self._stop_owned(timeout, None)
 
-        Rejects invalid budgets before touching ownership. Cancels the
-        reconnect runner and ingress worker, closes the owned connection,
-        and drains the ingress queue (counted as ``dropped_inbound`` — a
-        bounded shutdown is allowed to leave queued lines unadmitted, never
-        half-admitted). When cleanup cannot finish inside the deadline the
-        session ends abandoned and reports health ``failed`` instead of
-        pretending it retired.
-        """
+    async def _stop_owned(
+        self, timeout: float, ready: asyncio.Future[None] | None
+    ) -> None:
         validate_stop_timeout(timeout)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -433,76 +490,53 @@ class IrcSession:
                 "IRC shutdown deadline expired waiting for cleanup"
             ) from None
         try:
+            if ready is not None and self._ready is not ready:
+                return
             if self._phase is _SessionPhase.STOPPED:
                 return
+            first_stop = not self._stop_requested
+            self._stop_requested = True
+            # A completed failure is retryable on a later stop; a running
+            # close always retains ownership.
+            if self._cleanup is not None and self._cleanup.done():
+                if not self._cleanup.cancelled():
+                    self._cleanup.exception()
+                self._cleanup = None
             self._transition(_SessionPhase.STOPPING)
             self._set_state("stopping")
+            self._connection_token = None
             tasks = [task for task in (self._runner, self._worker) if task is not None]
-            # Cancel the reconnect runner first: it owns connection
-            # replacement, so no new connection may appear after this point.
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if self._connection is not None and (
-                self._runner is None or self._runner.done()
-            ):
-                if self._runner is not None and not self._runner.cancelled():
-                    self._runner.exception()
-                # Retry failed native cleanup under the same session deadline
-                # and deadline. Do not cancel this freshly created task.
-                self._runner = asyncio.create_task(
-                    self._close_connection(self._connection), name="irc-cleanup"
-                )
-                tasks.append(self._runner)
-            pending: set[asyncio.Task[None]] = set()
+            if first_stop:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
             try:
                 if tasks:
-                    _, pending = await asyncio.wait(
-                        tasks, timeout=max(0.0, deadline - loop.time())
-                    )
-                if (
-                    not pending
-                    and self._connection is not None
-                    and self._runner is not None
-                    and self._runner.cancelled()
-                ):
-                    # Cancellation can interrupt the runner inside close().
-                    # Retire that retained connection within the same
-                    # deadline.
-                    self._runner = asyncio.create_task(
-                        self._close_connection(self._connection), name="irc-cleanup"
-                    )
-                    tasks.append(self._runner)
-                    _, pending = await asyncio.wait(
-                        [self._runner], timeout=max(0.0, deadline - loop.time())
-                    )
+                    await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+                if self._runner is None or self._runner.done():
+                    if self._connection is not None and self._cleanup is None:
+                        self._cleanup = asyncio.create_task(
+                            self._close_connection(self._connection), name="irc-cleanup"
+                        )
+                    cleanup = self._cleanup
+                    if cleanup is not None:
+                        await asyncio.wait(
+                            [cleanup], timeout=max(0.0, deadline - loop.time())
+                        )
             finally:
-                # Do not suppress external stop() cancellation or claim the
-                # tasks were retired when asyncio.wait itself was interrupted.
-                pending.update(task for task in tasks if not task.done())
-                failure_recorded = False
+                cleanup = self._cleanup
+                if cleanup is not None:
+                    tasks.append(cleanup)
                 for task in tasks:
                     if task.done() and not task.cancelled():
                         exc = task.exception()
-                        # The reconnect runner's cleanup failure is logged
-                        # where it happens (in _run_connections); a failed
-                        # close retry or ingress worker is recorded HERE,
-                        # because this sweep is the only place its cause
-                        # becomes visible to an operator. One record per
-                        # stop: repeated cleanup attempts carry the same
-                        # cause.
-                        if (
-                            exc is not None
-                            and not failure_recorded
-                            and task.get_name() != "irc-reconnect"
-                        ):
+                        if exc is not None and task.get_name() == "irc-ingress":
                             _logger.warning(
                                 "IRC shutdown task %s failed: %s",
-                                task.get_name(),
-                                exc,
-                                exc_info=exc,
+                                task.get_name(), type(exc).__name__,
                             )
-                            failure_recorded = True
+                if cleanup is not None and cleanup.done() and self._connection is None:
+                    self._cleanup = None
                 while not self._queue.empty():
                     self._queue.get_nowait()
                     self._queue.task_done()
@@ -512,19 +546,21 @@ class IrcSession:
                         self._ready.cancel()
                     elif not self._ready.cancelled():
                         self._ready.exception()
-                if pending or self._connection is not None:
-                    # Retain each task through the existing references; a
-                    # follow-up stop may safely retry after it settles.
+                if (
+                    any(not task.done() for task in tasks)
+                    or self._connection is not None
+                ):
                     self._transition(_SessionPhase.ABANDONED)
                     self._set_state("failed")
                 else:
                     self._runner = self._worker = None
-                    self._connection = None
                     self._transition(_SessionPhase.STOPPED)
                     self._set_state("failed" if self._terminal_permanent else "unknown")
-            if pending:
-                raise RuntimeError("IRC session still owns cancellation-resistant work")
-            if self._connection is not None:
+            if self._phase is _SessionPhase.ABANDONED:
+                if any(not task.done() for task in tasks):
+                    raise RuntimeError(
+                        "IRC session still owns cancellation-resistant work"
+                    )
                 raise RuntimeError(
                     "IRC session still owns failed native connection cleanup"
                 )
@@ -533,10 +569,11 @@ class IrcSession:
 
     async def health(self) -> str:
         """``healthy`` / ``degraded`` / ``failed`` / ``unknown`` snapshot."""
+        return self.health_snapshot()
+
+    def health_snapshot(self) -> str:
         if self._phase is _SessionPhase.ABANDONED or self.state == "failed":
             return "failed"
-        if self.state == "degraded":
-            return "degraded"
         if self._phase in (
             _SessionPhase.NEW,
             _SessionPhase.STARTING,
@@ -560,6 +597,7 @@ class IrcSession:
         """Bounded-admission and recovery counters without credentials."""
         return {
             "state": self.state,
+            "health": self.health_snapshot(),
             "dropped_inbound": self.dropped_inbound,
             "failed_inbound": self.failed_inbound,
             "filtered_inbound": self.filtered_inbound,

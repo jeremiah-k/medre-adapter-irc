@@ -159,10 +159,11 @@ async def test_started_session_receives_the_admission_callback():
         return session
 
     instance = adapter(session_factory=factory)
-    context, _ = make_context()
+    context, admitted = make_context()
     await instance.start(context)
     assert factory_sessions[0].start_calls == 1
-    assert factory_sessions[0].receive == instance._admit_line
+    await factory_sessions[0].receive(wire_line(text="owned callback"))
+    assert admitted[0][0].payload["text"] == "owned callback"
     info = await instance.health_check()
     assert info.health == "healthy"
     assert info.version and info.capabilities is CAPABILITIES
@@ -240,19 +241,19 @@ async def test_admit_line_prefers_server_time_and_msgid_identity():
     assert event.event_id.endswith("#medre:srv-1")
 
 
-async def test_replayed_line_without_msgid_cannot_admit_twice():
+async def test_replayed_line_with_server_time_cannot_admit_twice():
     instance, admitted = accepting_adapter()
-    replay = wire_line(text="same body")
+    replay = wire_line(text="same body", timestamp=NOW)
     await instance._admit_line(replay)
     await instance._admit_line(replay)
     assert len(admitted) == 1, "the deterministic hash dedups a replayed line"
 
 
-async def test_stale_lines_admit_as_recovered():
+async def test_stale_lines_admit_as_history():
     instance, admitted = accepting_adapter()
     stale = wire_line(text="buffered replay", timestamp=NOW - timedelta(seconds=5))
     await instance._admit_line(stale)
-    assert admitted[0][1] == "recovered"
+    assert admitted[0][1] == "history"
 
 
 async def test_duplicate_admission_refusal_is_swallowed():
@@ -339,7 +340,7 @@ async def test_deliver_without_echo_is_local_transport_with_the_note():
     assert result.confirmation_level == "local_transport"
     assert result.native_message_id is None
     assert result.note == (
-        "no IRC echo within the window; recipient delivery is unconfirmed"
+        "no correlated IRC echo with a message ID; recipient delivery is unconfirmed"
     )
     await instance.stop(5)
 
@@ -418,3 +419,11 @@ async def test_startup_reason_wording():
     )
     assert "unreachable" in startup_reason(AdapterSendError("timeout"))
     assert startup_reason(RuntimeError("other")).startswith("IRC startup")
+
+
+async def test_untagged_identical_live_lines_are_not_conflated():
+    instance, admitted = accepting_adapter()
+    await instance._admit_line(wire_line())
+    await instance._admit_line(wire_line())
+    assert len(admitted) == 2
+    assert admitted[0][0].event_id != admitted[1][0].event_id

@@ -36,7 +36,7 @@ from medre.core.contracts import (
     DuplicateEventError,
 )
 from medre.core.contracts.adapter import AdapterContext
-from medre.core.rendering.renderer import RenderingResult
+from medre.core.rendering.renderer import RenderingContext, RenderingResult
 
 from medre.adapters.irc.adapter import IrcAdapter
 from medre.adapters.irc.config import IrcConfig
@@ -59,7 +59,9 @@ TLS_WORDING = (
     "IRC TLS certificate verification failed; check the server certificate "
     "or CA bundle"
 )
-NO_ECHO_NOTE = "no IRC echo within the window; recipient delivery is unconfirmed"
+NO_ECHO_NOTE = (
+    "no correlated IRC echo with a message ID; recipient delivery is unconfirmed"
+)
 
 
 def _load_client():
@@ -307,10 +309,7 @@ async def test_deliver_is_echo_confirmed_with_server_msgid(stack):
 
 async def test_deliver_without_echo_support_is_local_transport(tls_paths):
     cert, key = tls_paths
-    caps = (
-        "sasl server-time message-tags multi-prefix extended-join "
-        "account-tag cap-notify"
-    )
+    caps = "sasl"
     instance = await FakeIrcServer.start(
         tls_context=build_server_tls_context(cert, key),
         advertised_caps=caps,
@@ -329,7 +328,8 @@ async def test_deliver_without_echo_support_is_local_transport(tls_paths):
             # The write crossed the wire exactly once, and the call returned
             # normally: a local-transport write is never a failed delivery,
             # so core must not schedule a duplicate attempt.
-            assert len(client_privmsgs(instance)) == 1
+            await wait_until(lambda: len(client_privmsgs(instance)) == 1)
+            assert client_privmsgs(instance) == [f"PRIVMSG {CHANNEL} :unconfirmed line"]
         finally:
             await built.adapter.stop(5.0)
     finally:
@@ -589,6 +589,7 @@ async def test_credentials_absent_from_logs_diagnostics_and_startup_info(stack, 
         for message in messages:
             assert probe not in message
         assert probe not in json.dumps(diagnostics, default=str)
+        assert probe not in caplog.text
         assert probe not in json.dumps(startup, default=str)
         assert probe not in json.dumps(dataclasses.asdict(info), default=str)
 
@@ -637,19 +638,20 @@ async def test_adapter_restart_against_same_store_admits_nothing_twice(
 async def test_send_in_flight_across_socket_drop_is_never_a_failed_send(tls_paths):
     """A write whose socket dies inside the echo window is unconfirmed, never failed.
 
-    The server cannot echo (echo-message is not negotiated), so the write
+    The server negotiates echo-message but withholds its echo, so the write
     is guaranteed to sit in its echo window when the socket drops: the
     delivery must come back ``local_transport`` — a result, not an
     exception — and the recovered connection must accept writes again.
     """
     cert, key = tls_paths
     caps = (
-        "sasl server-time message-tags multi-prefix extended-join "
+        "sasl echo-message server-time message-tags multi-prefix extended-join "
         "account-tag cap-notify"
     )
     instance = await FakeIrcServer.start(
         tls_context=build_server_tls_context(cert, key),
         advertised_caps=caps,
+        suppress_echo=True,
         sasl_username=USER,
         sasl_password=SECRET,
     )
@@ -660,6 +662,7 @@ async def test_send_in_flight_across_socket_drop_is_never_a_failed_send(tls_path
             assert await healthy_within(built) == "healthy"
             delivery = asyncio.create_task(built.adapter.deliver(rendered("in-flight")))
             await wait_until(lambda: len(client_privmsgs(instance)) == 1, timeout=4.0)
+            assert not delivery.done()
             await instance.drop_connection()
             outcome = await delivery
             assert outcome.confirmation_level == "local_transport"
@@ -801,7 +804,7 @@ async def test_two_deliveries_in_one_pace_slot_are_paced_and_both_confirmed(
         writes = [
             times[i]
             for i, line in enumerate(built.server.received)
-            if "@+medre=1 PRIVMSG" in line
+            if line.startswith("@+medre=") and " PRIVMSG " in line
         ]
         assert len(writes) == 2
         assert writes[1] - writes[0] >= 0.25
@@ -833,8 +836,7 @@ async def test_stop_during_start_retires_bounded_and_clean(tls_paths):
         try:
             task = asyncio.create_task(built.adapter.start(built.ctx))
             await wait_until(
-                lambda: built.session() is not None
-                and built.session().state == "starting",
+                lambda: "AUTHENTICATE PLAIN" in instance.received,
                 timeout=4.0,
             )
             loop = asyncio.get_running_loop()
@@ -933,6 +935,8 @@ async def test_naive_unparsable_and_missing_time_tags_never_lose_a_line(stack):
     unparsable or naive tags are ignored, the session admits the line on its
     own clock, and ``invalid_time_tag`` counts the fact in diagnostics.
     """
+    fixed_clock = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    stack.ctx.clock = lambda: fixed_clock
     await stack.adapter.start(stack.ctx)
     assert await healthy_within(stack) == "healthy"
     await stack.server.send_line(
@@ -954,7 +958,7 @@ async def test_naive_unparsable_and_missing_time_tags_never_lose_a_line(stack):
     ]
     for event in stack.sink.events:
         assert event.timestamp.tzinfo is not None  # always aware
-        assert event.timestamp.year >= 2026  # the session clock, not 12:00 naive
+        assert event.timestamp == fixed_clock
     assert stack.sink.provenances == ["live", "live", "live"]
     diagnostics = stack.adapter.diagnostics()
     assert diagnostics["invalid_time_tag"] == 2
@@ -966,10 +970,10 @@ async def test_naive_unparsable_and_missing_time_tags_never_lose_a_line(stack):
 # ---------------------------------------------------------------------------
 
 
-async def test_hard_ceiling_body_fits_one_tagged_wire_line(server, tls_paths):
+async def test_hard_ceiling_body_fits_one_wire_line(server, tls_paths):
     """A body at the hard ceiling must survive renderer → session → wire.
 
-    R1's arithmetic: the outbound tag block (+medre=1) and the longest
+    The optional correlation tag is omitted when the longest
     legal channel (50 bytes) leave at most 440 body bytes; the previous
     450 ceiling let the renderer approve a body the client then refused
     permanently on a maxed configuration. The ceiling test drives a
@@ -978,7 +982,9 @@ async def test_hard_ceiling_body_fits_one_tagged_wire_line(server, tls_paths):
     """
     from medre.adapters.irc.config import TEXT_BYTES_LIMIT
     from medre.adapters.irc.profile import CAPABILITIES
+    from medre.adapters.irc.events import message_event
     from medre.adapters.irc.renderer import TEXT_BYTES_LIMIT as RENDERER_LIMIT
+    from medre.adapters.irc.renderer import IrcRenderer
 
     # The three declared ceilings agree (config, renderer, capabilities).
     assert TEXT_BYTES_LIMIT == RENDERER_LIMIT == CAPABILITIES.max_text_bytes
@@ -994,15 +1000,37 @@ async def test_hard_ceiling_body_fits_one_tagged_wire_line(server, tls_paths):
         await built.adapter.start(built.ctx)
         assert await healthy_within(built) == "healthy"
         body = "x" * TEXT_BYTES_LIMIT
-        result = await built.adapter.deliver(rendered(body, target=long_channel))
-        assert result.confirmation_level == "remote_service"
+        renderer = IrcRenderer(
+            configs={
+                built.config.adapter_id: dataclasses.replace(
+                    built.config, relay_prefix=""
+                )
+            }
+        )
+        event = message_event(
+            "source", channel="#source", message_id="ceiling", text=body,
+            timestamp=built.ctx.clock(), nick="river",
+        )
+        rendering = await renderer.render(
+            event,
+            RenderingContext(
+                target_adapter=built.config.adapter_id, target_channel=long_channel,
+                target_platform="irc", delivery_strategy="direct",
+            ),
+        )
+        assert rendering.payload["text"] == body and not rendering.truncated
+        result = await built.adapter.deliver(rendering)
+        assert result.confirmation_level == "local_transport"
+        await wait_until(lambda: len(client_privmsgs(server)) == 1)
         wire = client_privmsgs(server)
         assert len(wire) == 1
         encoded = wire[0].encode("utf-8")
+        assert wire[0] == f"PRIVMSG {long_channel} :{body}"
         assert len(encoded) + 2 <= 512  # the line plus CRLF fits RFC 1459
         # One byte over the ceiling is refused before any write.
         with pytest.raises(AdapterPermanentError):
             await built.adapter.deliver(rendered(body + "x", target=long_channel))
+        assert client_privmsgs(server) == wire
     finally:
         await built.adapter.stop(5.0)
 

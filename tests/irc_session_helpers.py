@@ -153,8 +153,12 @@ class FakeConnection:
         return self.send_result
 
     @property
+    def ready(self) -> bool:
+        return not self.closed.is_set()
+
+    @property
     def healthy(self) -> bool:
-        return self._healthy
+        return self._healthy and self.ready
 
     @property
     def failed(self) -> bool:
@@ -210,6 +214,9 @@ class FakeSession:
         self.stop_timeouts.append(timeout)
 
     async def health(self) -> str:
+        return self.health_snapshot()
+
+    def health_snapshot(self) -> str:
         return self.health_value
 
     async def send(self, line):
@@ -227,6 +234,7 @@ class FakeSession:
     def diagnostics(self) -> dict:
         return {
             "state": self.state,
+            "health": self.health_value,
             "dropped_inbound": self.dropped_inbound,
             "failed_inbound": self.failed_inbound,
             "filtered_inbound": self.filtered_inbound,
