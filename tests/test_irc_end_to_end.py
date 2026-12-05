@@ -1,0 +1,873 @@
+"""End-to-end proof: real adapter + real session + real client, one fake network.
+
+Every scenario drives the whole stack —
+:class:`~medre.adapters.irc.adapter.IrcAdapter` →
+:class:`~medre.adapters.irc.session.IrcSession` →
+:class:`~medre.adapters.irc.client.IrcClient` — against the loopback fake IRC
+network in :mod:`tests.irc_helpers`, offline only. The client TLS factory seam
+is injected through the session's ``connection_factory`` argument; scenarios
+that must prove the production construction path (system trust store) omit the
+factory entirely. Collectable without pydle: the client import happens behind
+``importorskip``.
+"""
+
+import asyncio
+import base64
+import dataclasses
+import functools
+import json
+import logging
+import pathlib
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from irc_helpers import (
+    FakeIrcServer,
+    build_server_tls_context,
+    client_tls_context_factory,
+    generate_certificate,
+    openssl_available,
+    wait_until,
+)
+from medre.core.contracts import AdapterSendError, DuplicateEventError
+from medre.core.contracts.adapter import AdapterContext
+from medre.core.rendering.renderer import RenderingResult
+
+from medre.adapters.irc.adapter import IrcAdapter
+from medre.adapters.irc.config import IrcConfig
+from medre.adapters.irc.protocols import OutboundLine
+from medre.adapters.irc.session import IrcSession
+
+pytestmark = pytest.mark.sdk
+
+#: Distinctive credential for the leak proofs; never a real secret.
+SECRET = "e2e-only-password-777"
+NICK = "medrebot"
+FALLBACK_NICK = "medrebot2"
+USER = "bridge-account"
+CHANNEL = "#medre"
+SASL_WORDING = "IRC SASL authentication failed; check sasl_username and sasl_password"
+NO_SASL_WORDING = (
+    "IRC server does not offer SASL; refusing to connect without authentication"
+)
+TLS_WORDING = (
+    "IRC TLS certificate verification failed; check the server certificate "
+    "or CA bundle"
+)
+NO_ECHO_NOTE = "no IRC echo within the window; recipient delivery is unconfirmed"
+
+
+def _load_client():
+    """Import the client (and thus pydle) only where pydle is installed."""
+    pytest.importorskip("pydle")
+    pytest.importorskip("puresasl")
+    from medre.adapters.irc import client
+
+    return client
+
+
+class AdmissionSink:
+    """``ctx.admit_inbound`` double mirroring core's durable dedup.
+
+    Records ``(event, provenance)`` and raises :class:`DuplicateEventError`
+    for an ``event_id`` it has already accepted, exactly like the real
+    durable ingress seam. ``entered`` counts admissions that started, so a
+    test can observe the in-flight line before stopping the stack.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[object] = []
+        self.provenances: list[str] = []
+        self._seen: set[str] = set()
+        self.gate: asyncio.Event | None = None
+        self.entered = 0
+
+    async def __call__(self, event, provenance, attachment=None):
+        self.entered += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        if event.event_id in self._seen:
+            raise DuplicateEventError(event.event_id)
+        self._seen.add(event.event_id)
+        self.events.append(event)
+        self.provenances.append(provenance)
+
+    async def wait(self, count: int, timeout: float = 4.0) -> None:
+        await wait_until(lambda: len(self.events) >= count, timeout=timeout)
+
+
+@pytest.fixture
+def tls_paths(tmp_path: pathlib.Path):
+    if not openssl_available():
+        pytest.skip("openssl CLI is not available for throwaway test certificates")
+    return generate_certificate(tmp_path / "tls")
+
+
+@pytest.fixture
+async def server(tls_paths):
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    yield instance
+    await instance.stop()
+
+
+def make_config(server, **overrides) -> IrcConfig:
+    values: dict[str, object] = {
+        "adapter_id": "irc-e2e",
+        "server": "127.0.0.1",
+        "port": server.port,
+        "channels": (CHANNEL,),
+        "nickname": NICK,
+        "fallback_nicknames": (FALLBACK_NICK,),
+        "sasl_mechanism": "PLAIN",
+        "sasl_username": USER,
+        "sasl_password": SECRET,
+        "connect_timeout_seconds": 5.0,
+        "echo_window_seconds": 1.0,
+        "send_pace_seconds": 0.05,
+        "send_timeout_seconds": 2.0,
+        "reconnect_delay_seconds": 0.2,
+        "reconnect_max_delay_seconds": 0.5,
+    }
+    values.update(overrides)
+    return IrcConfig(**values)
+
+
+class Stack:
+    """One wired adapter lifetime plus its context, sink and server."""
+
+    def __init__(self, adapter, ctx, config, sink, server) -> None:
+        self.adapter = adapter
+        self.ctx = ctx
+        self.config = config
+        self.sink = sink
+        self.server = server
+
+    def session(self):
+        return self.adapter._session
+
+    def reconnects(self) -> int:
+        session = self.adapter._session
+        return session.reconnects if session is not None else 0
+
+
+def build_stack(
+    server,
+    tls_paths,
+    *,
+    sink: AdmissionSink | None = None,
+    production_client: bool = False,
+    **overrides,
+) -> Stack:
+    """Wire adapter → session → real client; ``production_client`` skips the seam."""
+    config = make_config(server, **overrides)
+    session_factory = None
+    if not production_client:
+        module = _load_client()
+        factory = client_tls_context_factory(tls_paths[0])
+        session_factory = functools.partial(
+            IrcSession,
+            connection_factory=functools.partial(
+                module.IrcClient, tls_context_factory=factory
+            ),
+        )
+    adapter = IrcAdapter(config, session_factory=session_factory)
+    sink = sink if sink is not None else AdmissionSink()
+
+    async def publish(event) -> None:  # pragma: no cover - durable path is used
+        raise AssertionError("publish_inbound must not be used by the IRC adapter")
+
+    ctx = AdapterContext(
+        adapter_id=config.adapter_id,
+        publish_inbound=publish,
+        logger=logging.getLogger("irc-e2e"),
+        clock=lambda: datetime.now(UTC),
+        shutdown_event=asyncio.Event(),
+        admit_inbound=sink,
+    )
+    return Stack(adapter, ctx, config, sink, server)
+
+
+@pytest.fixture
+async def stack(server, tls_paths):
+    built = build_stack(server, tls_paths)
+    try:
+        yield built
+    finally:
+        await built.adapter.stop(5.0)
+
+
+def rendered(text: str, target: str = CHANNEL) -> RenderingResult:
+    return RenderingResult(
+        f"rendered-{uuid4().hex}", "irc-e2e", target, {"text": text}, {}
+    )
+
+
+async def health_becomes(stack: Stack, expected: str, timeout: float = 5.0) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    observed = "unknown"
+    while True:
+        observed = (await stack.adapter.health_check()).health
+        if observed == expected:
+            return observed
+        if loop.time() >= deadline:
+            raise TimeoutError(f"health stayed {observed}, never {expected}")
+        await asyncio.sleep(0.02)
+
+
+async def healthy_within(stack: Stack, timeout: float = 5.0) -> str:
+    return await health_becomes(stack, "healthy", timeout)
+
+
+async def assert_stack_settled(*servers) -> None:
+    """No asyncio task outlives the stack; every server socket is closing."""
+
+    def server_sockets_closed() -> bool:
+        return all(
+            connection.writer.transport.is_closing()
+            for instance in servers
+            for connection in instance.connections
+        )
+
+    await wait_until(server_sockets_closed, timeout=3.0)
+    tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    for _ in range(100):
+        if not tasks:
+            break
+        await asyncio.sleep(0.02)
+        tasks = [
+            task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+        ]
+    assert not tasks, f"leftover asyncio tasks: {[task.get_name() for task in tasks]}"
+
+
+def client_privmsgs(server) -> list[str]:
+    """Wire lines the CLIENT sent as PRIVMSG (server echoes carry a nick! prefix)."""
+    found = []
+    for line in server.received:
+        rest = line.partition(" ")[2] if line.startswith("@") else line
+        if rest.startswith("PRIVMSG"):
+            found.append(line)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Scenario 1: start → ACTIVE → admit exactly once
+# ---------------------------------------------------------------------------
+
+
+async def test_start_reaches_active_and_admits_live_once(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    await stack.server.send_privmsg(CHANNEL, "river", "hello from the far side")
+    await stack.sink.wait(1)
+    (event,) = stack.sink.events
+    assert stack.sink.provenances == ["live"]
+    assert event.payload["text"] == "hello from the far side"
+    assert event.source_adapter == "irc-e2e"
+    assert event.source_channel_id == CHANNEL
+    native = event.metadata.native.data["irc"]
+    assert native["author_id"] == "river"
+    assert native["account"] == "someone"
+    assert "msg-" in event.event_id
+    info = await stack.adapter.health_check()
+    assert info.health == "healthy"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 2: echo-confirmed delivery quotes the server's msgid
+# ---------------------------------------------------------------------------
+
+
+async def test_deliver_is_echo_confirmed_with_server_msgid(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    result = await stack.adapter.deliver(rendered("ping from core"))
+    assert result.confirmation_level == "remote_service"
+    assert result.native_channel_id == CHANNEL
+    echo = stack.server.sent[-1]
+    wire_msgid = echo.split("msgid=", 1)[1].split(";", 1)[0].split(" ", 1)[0]
+    assert result.native_message_id == wire_msgid
+
+
+# ---------------------------------------------------------------------------
+# Scenario 3: unconfirmed delivery writes but stays local_transport
+# ---------------------------------------------------------------------------
+
+
+async def test_deliver_without_echo_support_is_local_transport(tls_paths):
+    cert, key = tls_paths
+    caps = (
+        "sasl server-time message-tags multi-prefix extended-join "
+        "account-tag cap-notify"
+    )
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        advertised_caps=caps,
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, tls_paths)
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            result = await built.adapter.deliver(rendered("unconfirmed line"))
+            assert result.confirmation_level == "local_transport"
+            assert result.note == NO_ECHO_NOTE
+            assert result.native_message_id is None
+            # The write crossed the wire exactly once, and the call returned
+            # normally: a local-transport write is never a failed delivery,
+            # so core must not schedule a duplicate attempt.
+            assert len(client_privmsgs(instance)) == 1
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+# ---------------------------------------------------------------------------
+# Scenario 4: own echoes and ACTION lines are never admitted
+# ---------------------------------------------------------------------------
+
+
+async def test_own_echo_and_action_lines_are_never_admitted(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    result = await stack.adapter.deliver(rendered("first line"))
+    assert result.confirmation_level == "remote_service"  # echo already correlated
+    assert stack.sink.events == []
+    await stack.server.send_line(
+        f":river!user@host PRIVMSG {CHANNEL} :\x01ACTION salutes\x01"
+    )
+    await wait_until(
+        lambda: stack.adapter.diagnostics()["filtered_inbound"] == 2, timeout=4.0
+    )
+    assert stack.sink.events == []
+    diagnostics = stack.adapter.diagnostics()
+    assert diagnostics["filtered_inbound"] == 2  # own echo + action
+    assert diagnostics["failed_inbound"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Scenario 5: SASL failure stops with the operator reason, no retry
+# ---------------------------------------------------------------------------
+
+
+async def test_sasl_failure_stops_with_operator_reason_and_no_retry(server, tls_paths):
+    built = build_stack(server, tls_paths, sasl_password="deliberately-wrong")
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            await built.adapter.start(built.ctx)
+        assert excinfo.value.args == (SASL_WORDING,)
+        assert excinfo.value.__suppress_context__ is True
+        # Exactly one connection attempt, one 904, zero abort ping-pong.
+        assert len(server.connections) == 1
+        nines = [line for line in server.sent if " 904 " in line]
+        assert len(nines) == 1
+        assert server.abort_authenticate_count == 0
+        assert built.adapter._session is None
+        await assert_stack_settled(server)
+    finally:
+        await built.adapter.stop(5.0)
+    # A correctly-configured adapter starts cleanly against the same network.
+    fresh = build_stack(server, tls_paths, sink=built.sink)
+    try:
+        await fresh.adapter.start(fresh.ctx)
+        assert await healthy_within(fresh) == "healthy"
+    finally:
+        await fresh.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 6: server without the SASL cap stops with its operator reason
+# ---------------------------------------------------------------------------
+
+
+async def test_missing_sasl_cap_stops_with_operator_reason(tls_paths):
+    cert, key = tls_paths
+    caps = (
+        "echo-message server-time message-tags multi-prefix extended-join "
+        "account-tag cap-notify"
+    )
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        advertised_caps=caps,
+        require_sasl=False,
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, tls_paths)
+        try:
+            with pytest.raises(RuntimeError) as excinfo:
+                await built.adapter.start(built.ctx)
+            assert excinfo.value.args == (NO_SASL_WORDING,)
+            assert built.adapter._session is None
+            await assert_stack_settled(instance)
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+# ---------------------------------------------------------------------------
+# Scenario 7: socket drop → bounded reconnect, transient sends meanwhile
+# ---------------------------------------------------------------------------
+
+
+async def test_socket_drop_reconnects_boundedly_and_sends_fail_transiently(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    await stack.server.send_privmsg(CHANNEL, "river", "before the drop")
+    await stack.sink.wait(1)
+    await stack.server.drop_connection()
+    assert await health_becomes(stack, "degraded") == "degraded"
+    with pytest.raises(AdapterSendError) as excinfo:
+        await stack.adapter.deliver(rendered("while down"))
+    assert excinfo.value.transient is True
+    assert client_privmsgs(stack.server) == []  # nothing was written while down
+    assert await health_becomes(stack, "healthy") == "healthy"
+    assert stack.reconnects() == 1
+    assert stack.server.join_attempts[CHANNEL] == 2
+    result = await stack.adapter.deliver(rendered("after recovery"))
+    assert result.confirmation_level == "remote_service"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 8 + stop sequence: bounded stop, QUIT last, queue dropped honestly
+# ---------------------------------------------------------------------------
+
+
+async def test_stop_budget_quits_last_and_drops_queued_lines_honestly(
+    server, tls_paths
+):
+    built = build_stack(server, tls_paths, inbound_queue_size=10)
+    try:
+        await built.adapter.start(built.ctx)
+        assert await healthy_within(built) == "healthy"
+        # Park the admission worker inside the sink, then queue two lines:
+        # one dequeued and interrupted mid-admission, one still queued.
+        built.sink.gate = asyncio.Event()
+        await built.server.send_privmsg(CHANNEL, "river", "in flight")
+        await wait_until(lambda: built.sink.entered == 1, timeout=4.0)
+        await built.server.send_privmsg(CHANNEL, "river", "queued behind")
+        await wait_until(lambda: built.session()._queue.qsize() == 1, timeout=4.0)
+        session = built.session()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await built.adapter.stop(5.0)
+        assert loop.time() - started < 5.0  # bounded by the budget, honestly retired
+        # QUIT is the last client line the fake ever received.
+        await wait_until(lambda: server.received[-1].startswith("QUIT"), timeout=4.0)
+        assert client_privmsgs(server) == []
+        # Both unadmitted lines are counted; neither was half-admitted.
+        assert session.dropped_inbound == 2
+        assert built.sink.events == []
+        assert built.adapter._session is None
+        await server.stop()
+        await assert_stack_settled()
+    finally:
+        await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 9: multi-line canonical text relays as exactly one wire line
+# ---------------------------------------------------------------------------
+
+
+async def test_multiline_body_renders_one_wire_line(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    result = await stack.adapter.deliver(rendered("hello\r\nQUIT :injected"))
+    assert result.confirmation_level == "remote_service"
+    wire = client_privmsgs(stack.server)
+    assert len(wire) == 1
+    assert wire[0].endswith("PRIVMSG #medre :hello QUIT :injected")
+    # The injected text exists only inside the one body: no second command
+    # was ever placed on the wire.
+    quit_lines = [line for line in stack.server.received if "QUIT" in line]
+    assert quit_lines == [wire[0]]
+
+
+# ---------------------------------------------------------------------------
+# Scenario 10: TLS identity failure with the production client path
+# ---------------------------------------------------------------------------
+
+
+async def test_tls_identity_failure_is_permanent_on_production_path(server, tls_paths):
+    built = build_stack(server, tls_paths, production_client=True)
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            await built.adapter.start(built.ctx)
+        assert excinfo.value.args[0].startswith(
+            "IRC TLS certificate verification failed"
+        )
+        assert excinfo.value.__suppress_context__ is True
+        # The handshake failed before the fake's handler ever ran: no line,
+        # no connection state.
+        assert server.received == []
+        assert built.adapter._session is None
+        await assert_stack_settled(server)
+    finally:
+        await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Credentials never leak: logs, diagnostics, startup info, health info
+# ---------------------------------------------------------------------------
+
+
+async def test_credentials_absent_from_logs_diagnostics_and_startup_info(stack, caplog):
+    blob = base64.b64encode(f"\x00{USER}\x00{SECRET}".encode()).decode()
+    with caplog.at_level(logging.DEBUG):
+        await stack.adapter.start(stack.ctx)
+        assert await healthy_within(stack) == "healthy"
+        await stack.server.send_privmsg(CHANNEL, "river", "leak probe")
+        await stack.sink.wait(1)
+        result = await stack.adapter.deliver(rendered("leak probe out"))
+        assert result.confirmation_level == "remote_service"
+        diagnostics = stack.adapter.diagnostics()
+        startup = stack.adapter.startup_info()
+        info = await stack.adapter.health_check()
+        await stack.adapter.stop(5.0)
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages, "the run must produce log records to inspect"
+    for probe in (SECRET, blob):
+        for message in messages:
+            assert probe not in message
+        assert probe not in json.dumps(diagnostics, default=str)
+        assert probe not in json.dumps(startup, default=str)
+        assert probe not in json.dumps(dataclasses.asdict(info), default=str)
+
+
+# ---------------------------------------------------------------------------
+# Restart against the same store admits nothing twice
+# ---------------------------------------------------------------------------
+
+
+async def test_adapter_restart_against_same_store_admits_nothing_twice(
+    server, tls_paths
+):
+    sink = AdmissionSink()
+    first = build_stack(server, tls_paths, sink=sink)
+    try:
+        await first.adapter.start(first.ctx)
+        assert await healthy_within(first) == "healthy"
+        await server.send_privmsg(CHANNEL, "river", "replay me")
+        await sink.wait(1)
+        replay_line = server.sent[-1]
+    finally:
+        await first.adapter.stop(5.0)
+    second = build_stack(server, tls_paths, sink=sink)
+    try:
+        await second.adapter.start(second.ctx)
+        assert await healthy_within(second) == "healthy"
+        # The network replays the identical wire line (same msgid tag).
+        await server.send_line(replay_line)
+        await wait_until(lambda: second.sink.entered == 2, timeout=4.0)
+        assert len(sink.events) == 1  # the original admission only
+        assert second.adapter.diagnostics()["failed_inbound"] == 0
+        assert second.adapter.diagnostics()["dropped_inbound"] == 0
+        # A fresh line still flows after the restart.
+        await server.send_privmsg(CHANNEL, "river", "fresh after restart")
+        await sink.wait(2)
+        assert sink.provenances == ["live", "live"]
+    finally:
+        await second.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: reconnect during an in-flight send
+# ---------------------------------------------------------------------------
+
+
+async def test_send_in_flight_across_socket_drop_is_never_a_failed_send(tls_paths):
+    """A write whose socket dies inside the echo window is unconfirmed, never failed.
+
+    The server cannot echo (echo-message is not negotiated), so the write
+    is guaranteed to sit in its echo window when the socket drops: the
+    delivery must come back ``local_transport`` — a result, not an
+    exception — and the recovered connection must accept writes again.
+    """
+    cert, key = tls_paths
+    caps = (
+        "sasl server-time message-tags multi-prefix extended-join "
+        "account-tag cap-notify"
+    )
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        advertised_caps=caps,
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, tls_paths)
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            delivery = asyncio.create_task(built.adapter.deliver(rendered("in-flight")))
+            await wait_until(lambda: len(client_privmsgs(instance)) == 1, timeout=4.0)
+            await instance.drop_connection()
+            outcome = await delivery
+            assert outcome.confirmation_level == "local_transport"
+            assert outcome.note == NO_ECHO_NOTE
+            assert await health_becomes(built, "healthy") == "healthy"
+            result = await built.adapter.deliver(rendered("after the storm"))
+            assert result.confirmation_level == "local_transport"
+            assert len(client_privmsgs(instance)) == 2  # recovery writes again
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: server accepts then drops during registration — start bounded
+# ---------------------------------------------------------------------------
+
+
+async def test_drop_during_registration_bounds_start_without_spinning(tls_paths):
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        close_on_first_line=True,
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, tls_paths, connect_timeout_seconds=2.0)
+        try:
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            with pytest.raises(RuntimeError, match="network is unreachable"):
+                await built.adapter.start(built.ctx)
+            assert loop.time() - started < 2.0 * built.config.connect_timeout_seconds
+            assert len(instance.connections) <= 8  # bounded attempts, no spin
+            assert built.adapter._session is None
+            await assert_stack_settled(instance)
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: 433 with no fallback left stops permanently
+# ---------------------------------------------------------------------------
+
+
+async def test_nick_exhaustion_stops_adapter_permanently(server, tls_paths):
+    server.taken_nicks.add(NICK)
+    built = build_stack(server, tls_paths, fallback_nicknames=())
+    try:
+        with pytest.raises(RuntimeError, match="no fallback nickname was accepted"):
+            await built.adapter.start(built.ctx)
+        assert len(server.connections) == 1
+        assert built.adapter._session is None
+        await assert_stack_settled(server)
+    finally:
+        await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: kick and refused rejoin degrade health, no retry storm
+# ---------------------------------------------------------------------------
+
+
+async def test_kick_then_refused_rejoin_degrades_without_retry_storm(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    stack.server.refused_channels[CHANNEL] = "473"
+    await stack.server.kick(CHANNEL, reason="make room")
+    assert await health_becomes(stack, "degraded") == "degraded"
+    await wait_until(
+        lambda: stack.server.join_attempts.get(CHANNEL, 0) >= 2, timeout=4.0
+    )
+    assert stack.server.join_attempts[CHANNEL] == 2  # exactly one rejoin attempt
+    info = await stack.adapter.health_check()
+    assert info.health == "degraded"
+    assert stack.reconnects() == 0  # a kick never replaces the connection
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: escaped tag values decode once; text stays verbatim
+# ---------------------------------------------------------------------------
+
+
+async def test_escaped_tag_values_decode_once_text_stays_verbatim(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    await stack.server.send_line(
+        "@msgid=esc-1;account=x\\:y :eve!user@host PRIVMSG #medre :a\\nb\\:c"
+    )
+    await stack.sink.wait(1)
+    (event,) = stack.sink.events
+    assert event.payload["text"] == "a\\nb\\:c"  # literal backslashes preserved
+    native = event.metadata.native.data["irc"]
+    assert native["account"] == "x;y"  # the TAG value was unescaped exactly once
+    assert event.event_id.endswith(":esc-1")  # the msgid became the identity
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: an inbound line longer than the budget is still honest
+# ---------------------------------------------------------------------------
+
+
+async def test_oversize_inbound_line_is_admitted_without_breaking_the_stack(stack):
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    await stack.server.send_line(
+        f"@msgid=big-1 :big!user@host PRIVMSG {CHANNEL} :{'x' * 2000}"
+    )
+    await stack.sink.wait(1)
+    (event,) = stack.sink.events
+    assert len(event.payload["text"]) == 2000
+    await stack.adapter.health_check()
+    result = await stack.adapter.deliver(rendered("still alive"))
+    assert result.confirmation_level == "remote_service"
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: two deliveries inside one pace slot are paced, both confirmed
+# ---------------------------------------------------------------------------
+
+
+async def test_two_deliveries_in_one_pace_slot_are_paced_and_both_confirmed(
+    server, tls_paths
+):
+    built = build_stack(server, tls_paths, send_pace_seconds=0.3)
+    try:
+        await built.adapter.start(built.ctx)
+        assert await healthy_within(built) == "healthy"
+        first = asyncio.create_task(built.adapter.deliver(rendered("one")))
+        second = asyncio.create_task(built.adapter.deliver(rendered("two")))
+        first_result, second_result = await asyncio.gather(first, second)
+        assert first_result.confirmation_level == "remote_service"
+        assert second_result.confirmation_level == "remote_service"
+        times = built.server.received_times
+        writes = [
+            times[i]
+            for i, line in enumerate(built.server.received)
+            if "@+medre=1 PRIVMSG" in line
+        ]
+        assert len(writes) == 2
+        assert writes[1] - writes[0] >= 0.25
+    finally:
+        await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: stop() during start()
+# ---------------------------------------------------------------------------
+
+
+async def test_stop_during_start_retires_bounded_and_clean(tls_paths):
+    """stop() while start() is parked mid-SASL retires everything, bounded.
+
+    The silent server answers nothing, so start() cannot leave the
+    STARTING phase on its own; the stop must cancel the parked open,
+    close the one connection, and leave no replacement or task behind.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        silent=True,
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, tls_paths)
+        try:
+            task = asyncio.create_task(built.adapter.start(built.ctx))
+            await wait_until(
+                lambda: built.session() is not None
+                and built.session().state == "starting",
+                timeout=4.0,
+            )
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await built.adapter.stop(5.0)
+            assert loop.time() - started < 5.0
+            with pytest.raises((asyncio.CancelledError, RuntimeError)):
+                await asyncio.wait_for(asyncio.shield(task), 5.0)
+            assert task.done()
+            assert built.adapter._session is None
+            # No replacement connection ever appears after the stop.
+            connections_after = len(instance.connections)
+            await asyncio.sleep(0.3)
+            assert len(instance.connections) == connections_after
+            await instance.stop()
+            await assert_stack_settled()
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: stop() during reconnect
+# ---------------------------------------------------------------------------
+
+
+async def test_stop_during_reconnect_builds_no_replacement(server, tls_paths):
+    built = build_stack(server, tls_paths)
+    try:
+        await built.adapter.start(built.ctx)
+        assert await healthy_within(built) == "healthy"
+        await built.server.drop_connection()
+        assert await health_becomes(built, "degraded") == "degraded"
+        connections_before = len(server.connections)
+        await built.adapter.stop(5.0)
+        assert len(server.connections) == connections_before
+        assert built.adapter._session is None
+        await server.stop()
+        await assert_stack_settled()
+    finally:
+        await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: second start() after a completed stop (real session+client)
+# ---------------------------------------------------------------------------
+
+
+async def test_second_session_start_after_completed_stop_is_clean(server, tls_paths):
+    module = _load_client()
+    factory = client_tls_context_factory(tls_paths[0])
+    lines: list[object] = []
+
+    async def receive(line) -> None:
+        lines.append(line)
+
+    config = make_config(server)
+    session = IrcSession(
+        config,
+        receive,
+        connection_factory=functools.partial(
+            module.IrcClient, tls_context_factory=factory
+        ),
+    )
+    try:
+        await session.start()
+        assert await session.health() == "healthy"
+        await server.send_privmsg(CHANNEL, "river", "first lifetime")
+        await wait_until(lambda: len(lines) >= 1, timeout=4.0)
+        await session.stop(5.0)
+        assert await session.health() == "unknown"
+
+        await session.start()
+        assert await session.health() == "healthy"
+        assert session.dropped_inbound == 0
+        await server.send_privmsg(CHANNEL, "river", "second lifetime")
+        await wait_until(lambda: len(lines) >= 2, timeout=4.0)
+        msgid = await session.send(OutboundLine(CHANNEL, "paced reply"))
+        assert msgid is not None
+    finally:
+        await session.stop(5.0)
