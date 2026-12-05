@@ -18,6 +18,7 @@ adapters:
       channels:
         - "#medre"
       nickname: "medre-bridge"
+      sasl_username: "bridge-account"
 
 routes:
   matrix_irc:

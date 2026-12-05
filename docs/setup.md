@@ -16,8 +16,9 @@
    python -m pip install "medre==0.3.2" "medre-adapter-matrix==0.3.2" "$ADAPTER_WHEEL"
    ```
 
-3. Supply the SASL credential through the environment, never in the config
-   file. For SASL PLAIN export
+3. SASL PLAIN needs both `sasl_username` (public, the example carries it)
+   and `sasl_password`. Supply the SASL credential through the environment,
+   never in the config file. For SASL PLAIN export
    `MEDRE_ADAPTER__IRC_BRIDGE__SASL_PASSWORD` (the token follows the
    adapter instance name in the route file). For SASL EXTERNAL set
    `tls_client_cert` and `tls_client_key` in the adapter section instead.
