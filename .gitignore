@@ -6,7 +6,7 @@ __pycache__/
 dist/
 build/
 
-# Local work in progress, sibling core checkouts and generated reports
+# Local agent work, sibling core checkouts and generated reports
 /.zcode/
 /.core/
 coderabbit_*.md

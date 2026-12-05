@@ -21,7 +21,7 @@
       "enabled": false
     },
     {
-      "description": "CI workflow python-version values follow the deliberate test matrix (3.11-3.15, minor-level); do not patch-pin them",
+      "description": "CI workflow python-version values follow the deliberate test matrix (3.11-3.14, minor-level); do not patch-pin them",
       "matchDepTypes": ["uses-with"],
       "matchDepNames": ["python"],
       "enabled": false
@@ -37,7 +37,7 @@
       "enabled": false
     },
     {
-      "description": "Trunk CLI releases carry no upstream release timestamp; track them from the launcher manifest without a minimum age",
+      "description": "Review CLI releases from the launcher manifest without a release timestamp",
       "matchDatasources": ["custom.trunk-cli"],
       "minimumReleaseAge": "0 days",
       "automerge": false
