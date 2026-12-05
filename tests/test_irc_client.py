@@ -1211,7 +1211,10 @@ async def test_close_during_tls_handshake_is_bounded_and_clean(tls_paths):
         await asyncio.wait_for(connection.close(), 2.0)
         elapsed = time.monotonic() - started
         assert elapsed < 2.0, elapsed
-        with pytest.raises(AdapterSendError, match="cancelled"):
+        # The typed outcome is interpreter-dependent (3.11 surfaces the
+        # cancelled SSL handshake as an empty OSError that open() maps to
+        # its transport-failure wording); both are transient types.
+        with pytest.raises(AdapterSendError, match="cancelled|connection failed"):
             await asyncio.wait_for(open_task, 2.0)
         await asyncio.wait_for(connection.wait_closed(), 2.0)
         tasks = [
