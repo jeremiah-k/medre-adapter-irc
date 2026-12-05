@@ -1477,6 +1477,49 @@ async def test_adapter_subset_request_when_server_offers_less(tls_paths):
         await instance.stop()
 
 
+class _DrainExplodingWriter:
+    """A transport writer whose drain always fails, like a reset socket."""
+
+    def __init__(self) -> None:
+        self.written: list[bytes] = []
+
+    def write(self, data) -> None:
+        self.written.append(bytes(data))
+
+    async def drain(self) -> None:
+        raise ConnectionResetError("transport was reset")
+
+    def close(self) -> None:
+        pass
+
+    def is_closing(self) -> bool:
+        return True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+async def test_drain_failure_after_the_write_raises_transiently(server, tls_paths):
+    """A drain that fails after the write is a transient failure, not evidence.
+
+    The bytes reached asyncio's buffer, but the transport failed before the
+    server accepted responsibility for them: the line may have been
+    processed or not, so the send raises a transient ``AdapterSendError``
+    and core retries — it cannot duplicate a line the server never saw.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    writer = _DrainExplodingWriter()
+    original = connection._client.connection.writer
+    connection._client.connection.writer = writer
+    with pytest.raises(AdapterSendError):
+        await connection.send(_outbound("#medre", "uncertain"))
+    assert writer.written and b"PRIVMSG #medre" in writer.written[0]
+    connection._client.connection.writer = original
+    await connection.close()
+    await assert_no_leftover_tasks(server)
+
+
 def _isupport(connection, line: str):
     """Feed one raw server line through the client's own parse path."""
     client = connection._client

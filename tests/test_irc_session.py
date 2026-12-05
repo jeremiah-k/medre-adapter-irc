@@ -301,6 +301,32 @@ async def test_pace_gate_fails_transiently_without_writing():
     await session.stop()
 
 
+async def test_replacement_during_a_paced_send_refuses_transiently():
+    """The pace slot never hides a dead connection: re-check at wake.
+
+    A send sleeping in its pace slot when its connection dies must raise a
+    transient ``AdapterSendError`` at the wake-time gate and must never
+    write through either the dead or the replacement connection (review
+    thread 28; the actual-replacement-during-pace regression).
+    """
+    factory = Factory(open_delay=0.5)
+    session = make_session(factory, make_config(send_pace_seconds=0.2))
+    await session.start()
+    await session.send(outbound("first"))
+    first = factory.connections[0]
+    paced = asyncio.create_task(session.send(outbound("paced")))
+    await eventually(lambda: session._send_lock.locked())
+    first.closed.set()  # the connection dies while the send is pacing
+    with pytest.raises(AdapterSendError, match="session is not ready"):
+        await paced
+    assert all(
+        connection.send_calls == []
+        for connection in factory.connections[1:]
+    )
+    assert first.send_calls == [outbound("first")]
+    await session.stop()
+
+
 async def test_native_transport_error_raises_transiently():
     factory = Factory(send_error=RuntimeError("socket went away"))
     session = make_session(factory)

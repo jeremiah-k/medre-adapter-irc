@@ -945,26 +945,52 @@ class IrcClient:
             if not echo_expected:
                 return None
             try:
-                return await asyncio.wait_for(
+                await asyncio.wait_for(
                     asyncio.shield(pending.future), self._config.echo_window_seconds
                 )
             except TimeoutError:
-                return None
+                pass
+            msgid: str | None = None
+            if pending.future.done() and not pending.future.cancelled():
+                msgid = pending.future.result()
+            if msgid is not None:
+                return msgid
+            if self._closed_event.is_set():
+                # The write and its drain completed, but the socket died
+                # before the correlated echo arrived: the server provably
+                # or possibly never processed the line. Report a transient
+                # failure so core retries — an at-least-once duplicate is
+                # safer than a silently lost line. An echo without a msgid
+                # still resolves the future; only a missing echo at the
+                # moment of a socket loss is the uncertain case.
+                raise AdapterSendError(
+                    "IRC connection was lost before the echo arrived"
+                ) from None
+            # Socket alive, echo window elapsed (or an echo without a
+            # msgid): the transport proves the handoff, the server never
+            # confirmed it. local_transport evidence, never a failed send.
+            return None
         except asyncio.CancelledError:
             if pending is not None and pending.written:
                 raise SendCancelled(self._echo_result(pending)) from None
             raise
         except (AttributeError, TimeoutError, OSError):
             if pending is not None and pending.written:
-                # Drain failed after the transport accepted the bytes. Never
-                # retry an already handed-off line merely for lack of an echo.
+                # The transport failed around the write: the bytes reached
+                # asyncio's buffer but the server never accepted
+                # responsibility for them. Transient — core retries, which
+                # cannot duplicate a line the server never saw.
                 self._on_socket_gone()
-                return self._echo_result(pending)
+                raise AdapterSendError(
+                    "IRC connection failed during the send"
+                ) from None
             raise AdapterSendError("IRC connection closed during send") from None
         except Exception:
             if pending is not None and pending.written:
                 self._on_socket_gone()
-                return self._echo_result(pending)
+                raise AdapterSendError(
+                    "IRC connection failed during the send"
+                ) from None
             raise
         finally:
             if pending is not None:
