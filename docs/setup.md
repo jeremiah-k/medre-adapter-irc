@@ -5,7 +5,10 @@
    certificate. Register or arrange invites for the bridged channels, and
    confirm the network offers the IRCv3 capabilities the bridge negotiates:
    `sasl`, `message-tags`, `echo-message`, `server-time`, `multi-prefix`,
-   `extended-join` and `cap-notify`.
+   `extended-join`, `account-tag` and `cap-notify` (only `sasl` is
+   required; the rest are optional and their absence degrades gracefully —
+   without `account-tag`, for example, the account of a line's author is
+   not decoded).
 2. Create a private working directory. Set `ADAPTER_WHEEL` to the absolute
    path of the adapter wheel. To build it from a source checkout, run
    `python -m pip wheel --no-deps --wheel-dir dist .` in that checkout.
@@ -13,7 +16,7 @@
    ```sh
    python3.12 -m venv .venv
    . .venv/bin/activate
-   python -m pip install "medre==0.3.2" "medre-adapter-matrix==0.3.2" "$ADAPTER_WHEEL"
+   python -m pip install "medre==0.3.2" "medre-adapter-matrix==0.3.0" "$ADAPTER_WHEEL"
    ```
 
 3. SASL PLAIN needs both `sasl_username` (public, the example carries it)
@@ -64,3 +67,20 @@
 
 Check redaction before sharing logs or a support bundle: search them for
 the SASL password and certificate key paths — the password must not appear.
+
+## Known limitations of the first release
+
+- Without a server `msgid` tag, a line's identity is a digest of channel,
+  nick, text and timestamp; collision-free deduplication then relies on the
+  preserved (millisecond) server-time precision, and two identical lines
+  from one nick inside one timestamp quantum admit once. With `msgid`
+  (ircd-side, IRCv3) identity is exact.
+- Own-line suppression rests on the active-nickname comparison the client
+  performs (case-folded, following nick changes). During the brief window
+  between a server-forced nick change and the client observing it, the
+  bridge's own echo could be classified as foreign; the echo-window
+  correlation is the second layer.
+- pydle applies the IRCv3 tag unescape table in tag order; values crafted
+  with overlapping escapes can decode differently from strict
+  implementations (upstream behaviour; the bridge never re-unescapes
+  message text).
