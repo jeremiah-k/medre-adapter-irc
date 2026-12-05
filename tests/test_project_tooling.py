@@ -90,8 +90,7 @@ def test_workflow_leaks_no_medre_namespaced_env_into_cli_commands():
         step
         for job in workflow["jobs"].values()
         for step in job["steps"]
-        if step.get("name")
-        == "Qualify released-core routes and example configuration"
+        if step.get("name") == "Qualify released-core routes and example configuration"
     )
     run = released_core["run"]
     # The hard-fail gate travels with the pytest command, not the step.

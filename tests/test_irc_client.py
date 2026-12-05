@@ -1596,7 +1596,7 @@ async def test_isupport_casemapping_ascii_is_accepted(server, tls_paths):
         _isupport(
             connection,
             ":fake 005 medrebot CASEMAPPING=ascii NETWORK=FakeNet"
-            " :are supported by this server"
+            " :are supported by this server",
         )
     )
     assert not connection.failed
@@ -1613,7 +1613,7 @@ async def test_isupport_casemapping_value_comparison_is_case_insensitive(
     await connection._client.on_raw(
         _isupport(
             connection,
-            ":fake 005 medrebot CASEMAPPING=RFC1459 :are supported by this server"
+            ":fake 005 medrebot CASEMAPPING=RFC1459 :are supported by this server",
         )
     )
     assert not connection.failed
@@ -1626,16 +1626,14 @@ async def test_isupport_without_casemapping_is_accepted(server, tls_paths):
     await connection._client.on_raw(
         _isupport(
             connection,
-            ":fake 005 medrebot NETWORK=FakeNet :are supported by this server"
+            ":fake 005 medrebot NETWORK=FakeNet :are supported by this server",
         )
     )
     assert not connection.failed
     assert connection._client._isupport.get("NETWORK") == "FakeNet"
 
 
-async def test_isupport_items_are_iterated_exactly_as_pydle_does(
-    server, tls_paths
-):
+async def test_isupport_items_are_iterated_exactly_as_pydle_does(server, tls_paths):
     """Parity with pydle.features.isupport.on_raw_005: items are [1:-1].
 
     The final parameter of a 005 line is the trailing human note, never an
@@ -1649,7 +1647,7 @@ async def test_isupport_items_are_iterated_exactly_as_pydle_does(
         _isupport(
             connection,
             ":fake 005 medrebot NETWORK=FakeNet"
-            " :CASEMAPPING=cp1252 appears only in the note"
+            " :CASEMAPPING=cp1252 appears only in the note",
         )
     )
     assert not connection.failed
@@ -1665,7 +1663,7 @@ async def test_isupport_unsupported_casemapping_refused_with_supported_set(
     await connection._client.on_raw(
         _isupport(
             connection,
-            ":fake 005 medrebot CASEMAPPING=cp1252 :are supported by this server"
+            ":fake 005 medrebot CASEMAPPING=cp1252 :are supported by this server",
         )
     )
     assert connection.failed

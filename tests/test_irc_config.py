@@ -93,9 +93,7 @@ def test_duplicate_channels_are_detected_across_case_folding():
 def test_duplicate_channel_error_names_the_pair():
     """The refusal names both spellings and their folded key (T-2)."""
     config = IrcConfig("bridge", "irc.example.org", ("#medre", "#MEDRE"))
-    with pytest.raises(
-        ValueError, match=r"#medre and #MEDRE both fold to #medre"
-    ):
+    with pytest.raises(ValueError, match=r"#medre and #MEDRE both fold to #medre"):
         config.validate()
 
 

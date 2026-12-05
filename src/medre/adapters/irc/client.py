@@ -836,7 +836,8 @@ class IrcClient:
         """Fence new work and await the one owned native cleanup task."""
         self._closed = True
         if self._close_task is None or (
-            self._close_task.done() and (
+            self._close_task.done()
+            and (
                 self._close_task.cancelled() or self._close_task.exception() is not None
             )
         ):
@@ -852,8 +853,8 @@ class IrcClient:
             await asyncio.gather(connect_task, return_exceptions=True)
         client = self._client
         if self._retiring_writer is None and client.connection is not None:
-            self._retiring_writer = (
-                client.connection.writer or getattr(client.connection, "retired_writer", None)
+            self._retiring_writer = client.connection.writer or getattr(
+                client.connection, "retired_writer", None
             )
         try:
             if client.connected and client.registered and not self._quit_attempted:
@@ -868,7 +869,8 @@ class IrcClient:
                     )
                 except (AttributeError, TimeoutError, OSError) as exc:
                     logger.debug(
-                        "IRC QUIT during close hit a dead socket: %s", type(exc).__name__
+                        "IRC QUIT during close hit a dead socket: %s",
+                        type(exc).__name__,
                     )
             if client.connection is not None:
                 await self._disconnect_quietly(client)
@@ -888,8 +890,7 @@ class IrcClient:
                     # session past its budget: record the abandonment and
                     # move on (N-2).
                     logger.debug(
-                        "IRC socket close did not finish within %.1f s; "
-                        "abandoned",
+                        "IRC socket close did not finish within %.1f s; " "abandoned",
                         _SOCKET_CLOSE_GRACE_SECONDS,
                     )
                 except OSError as exc:
@@ -956,7 +957,10 @@ class IrcClient:
                     ):
                         tags = {CLIENT_ONLY_TAG: token}
                     pending = _PendingEcho(
-                        channel_key(target), text, loop.create_future(), token if tags else ""
+                        channel_key(target),
+                        text,
+                        loop.create_future(),
+                        token if tags else "",
                     )
                     echo_expected = bool(
                         tags and self._client._capabilities.get("echo-message") is True
@@ -1155,7 +1159,9 @@ class IrcClient:
             return
         self._joined.discard(key)
         self._refused.add(key)
-        logger.warning("IRC refused the join of %s; retrying at a bounded rate", channel)
+        logger.warning(
+            "IRC refused the join of %s; retrying at a bounded rate", channel
+        )
         self._schedule_join_retry(channel)
         self._settle_open()
 

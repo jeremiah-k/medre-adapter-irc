@@ -38,10 +38,10 @@ from medre.config.model import (
 from medre.config.paths import resolve as resolve_paths
 from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
-from msgspec.structs import replace
 from medre.core.routing.models import Route, RouteSource, RouteTarget
 from medre.runtime.app import MedreApp, RuntimeState
 from medre.runtime.builder import RuntimeBuilder
+from msgspec.structs import replace
 
 from medre.adapters.irc.config import IrcConfig
 
@@ -193,11 +193,15 @@ async def test_route_message_each_way_through_the_runtime(server, tls_paths):
         event = replace(
             event,
             metadata=EventMetadata(
-                native=NativeMetadata(data={"matrix": {
-                    "schema_version": 1,
-                    "sender": "@river:example.org",
-                    "sender_display_name": "River",
-                }})
+                native=NativeMetadata(
+                    data={
+                        "matrix": {
+                            "schema_version": 1,
+                            "sender": "@river:example.org",
+                            "sender_display_name": "River",
+                        }
+                    }
+                )
             ),
         )
         await mx.simulate_inbound(event)
@@ -218,7 +222,9 @@ async def test_route_message_each_way_through_the_runtime(server, tls_paths):
             if "PRIVMSG" in line and "hello from matrix" in line
         ]
         assert len(outbound) == 1  # exactly one wire line per delivery
-        line = outbound[0].split(" ", 1)[1] if outbound[0].startswith("@") else outbound[0]
+        line = (
+            outbound[0].split(" ", 1)[1] if outbound[0].startswith("@") else outbound[0]
+        )
         assert line == f"PRIVMSG {CHANNEL} :[MA] River: hello from matrix"
 
         await server.send_privmsg(CHANNEL, "river", "hello from irc")
@@ -249,7 +255,9 @@ async def test_restart_against_the_same_sqlite_store_admits_no_duplicates(
         mx = app.adapters["mx_src"]
         await wait_until(lambda: len(mx.delivered_payloads) >= 1, timeout=10.0)
         replay_line = next(
-            item for item in server.sent if item.endswith(f"PRIVMSG {CHANNEL} :identity line")
+            item
+            for item in server.sent
+            if item.endswith(f"PRIVMSG {CHANNEL} :identity line")
         )
     finally:
         await app.stop()

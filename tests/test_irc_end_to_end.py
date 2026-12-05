@@ -1142,8 +1142,8 @@ async def test_hard_ceiling_body_fits_one_wire_line(server, tls_paths):
     and asserts the single wire line stayed within 512 bytes.
     """
     from medre.adapters.irc.config import TEXT_BYTES_LIMIT
-    from medre.adapters.irc.profile import CAPABILITIES
     from medre.adapters.irc.events import message_event
+    from medre.adapters.irc.profile import CAPABILITIES
     from medre.adapters.irc.renderer import TEXT_BYTES_LIMIT as RENDERER_LIMIT
     from medre.adapters.irc.renderer import IrcRenderer
 
@@ -1169,14 +1169,20 @@ async def test_hard_ceiling_body_fits_one_wire_line(server, tls_paths):
             }
         )
         event = message_event(
-            "source", channel="#source", message_id="ceiling", text=body,
-            timestamp=built.ctx.clock(), nick="river",
+            "source",
+            channel="#source",
+            message_id="ceiling",
+            text=body,
+            timestamp=built.ctx.clock(),
+            nick="river",
         )
         rendering = await renderer.render(
             event,
             RenderingContext(
-                target_adapter=built.config.adapter_id, target_channel=long_channel,
-                target_platform="irc", delivery_strategy="direct",
+                target_adapter=built.config.adapter_id,
+                target_channel=long_channel,
+                target_platform="irc",
+                delivery_strategy="direct",
             ),
         )
         assert rendering.payload["text"] == body and not rendering.truncated
@@ -1202,12 +1208,18 @@ async def test_hard_ceiling_body_fits_one_wire_line(server, tls_paths):
         assert len(spaced.encode("utf-8")) == TEXT_BYTES_LIMIT
         space_rendering = await renderer.render(
             message_event(
-                "source", channel="#source", message_id="ceiling-2", text=spaced,
-                timestamp=built.ctx.clock(), nick="river",
+                "source",
+                channel="#source",
+                message_id="ceiling-2",
+                text=spaced,
+                timestamp=built.ctx.clock(),
+                nick="river",
             ),
             RenderingContext(
-                target_adapter=built.config.adapter_id, target_channel=long_channel,
-                target_platform="irc", delivery_strategy="direct",
+                target_adapter=built.config.adapter_id,
+                target_channel=long_channel,
+                target_platform="irc",
+                delivery_strategy="direct",
             ),
         )
         assert space_rendering.payload["text"] == spaced
@@ -1393,9 +1405,7 @@ async def test_server_error_line_reports_degraded_and_recovers(stack, server, ca
     assert len(reasons) == 1, reasons
 
 
-async def test_oper_kill_ordering_records_the_server_reason_once(
-    stack, server, caplog
-):
+async def test_oper_kill_ordering_records_the_server_reason_once(stack, server, caplog):
     """The exact real-KILL wire ordering: own-QUIT echo, ERROR, then EOF.
 
     ergo routes a killed client's own QUIT line back before the ERROR line,
@@ -1409,7 +1419,9 @@ async def test_oper_kill_ordering_records_the_server_reason_once(
     await stack.adapter.start(stack.ctx)
     assert await healthy_within(stack) == "healthy"
     with caplog.at_level(logging.DEBUG):
-        await server.send_line(":medrebot!bridge@fake QUIT :Killed (qualification test)")
+        await server.send_line(
+            ":medrebot!bridge@fake QUIT :Killed (qualification test)"
+        )
         await server.send_line("ERROR :Killed (qualification test)")
         await server.drop_connection()
         assert await health_becomes(stack, "degraded") == "degraded"

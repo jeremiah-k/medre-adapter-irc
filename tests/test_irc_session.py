@@ -341,10 +341,7 @@ async def test_replacement_during_a_paced_send_refuses_transiently():
     first.closed.set()  # the connection dies while the send is pacing
     with pytest.raises(AdapterSendError, match="session is not ready"):
         await paced
-    assert all(
-        connection.send_calls == []
-        for connection in factory.connections[1:]
-    )
+    assert all(connection.send_calls == [] for connection in factory.connections[1:])
     assert first.send_calls == [outbound("first")]
     await session.stop()
 
@@ -721,6 +718,7 @@ async def test_degraded_membership_keeps_a_live_connection_delivering():
 async def test_retired_connection_callback_cannot_admit_after_restart():
     received = []
     factory = Factory()
+
     async def receive(item):
         received.append(item)
 

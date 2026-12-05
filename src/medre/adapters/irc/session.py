@@ -222,7 +222,11 @@ class IrcSession:
             except Exception:
                 _logger.warning("IRC startup cleanup retains unfinished native work")
             current = asyncio.current_task()
-            if current is not None and current.cancelling() == 0 and self._stop_requested:
+            if (
+                current is not None
+                and current.cancelling() == 0
+                and self._stop_requested
+            ):
                 # stop() cancelled the readiness future from its own
                 # cleanup; the caller never cancelled anything. Surface the
                 # typed outcome instead of a bare CancelledError, which a
@@ -556,7 +560,8 @@ class IrcSession:
                         if exc is not None and task.get_name() == "irc-ingress":
                             _logger.warning(
                                 "IRC shutdown task %s failed: %s",
-                                task.get_name(), type(exc).__name__,
+                                task.get_name(),
+                                type(exc).__name__,
                             )
                 if cleanup is not None and cleanup.done() and self._connection is None:
                     self._cleanup = None

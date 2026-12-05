@@ -552,7 +552,10 @@ class FakeIrcServer:
         self._send(connection, f"{prefix}:{nick}!bridge@fake PRIVMSG {target} :{body}")
 
     def _message_tags(
-        self, connection: _ConnectionState, account: str, client_tags: list[str] | None = None
+        self,
+        connection: _ConnectionState,
+        account: str,
+        client_tags: list[str] | None = None,
     ) -> str:
         fields: list[str] = []
         if "message-tags" in connection.acked_caps:
