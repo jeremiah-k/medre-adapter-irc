@@ -1005,3 +1005,58 @@ async def test_hard_ceiling_body_fits_one_tagged_wire_line(server, tls_paths):
             await built.adapter.deliver(rendered(body + "x", target=long_channel))
     finally:
         await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# P1-A proof: bounded admission never blocks the wire
+# ---------------------------------------------------------------------------
+
+
+async def test_slow_admission_queues_lines_and_never_stalls_the_wire(
+    server, tls_paths, caplog
+):
+    """N inbound lines are N admissions, with the wire alive throughout.
+
+    R2's P1-A proof obligations, through the real session + client: the
+    ingress worker parked inside a slow ``admit_inbound`` fills the
+    bounded queue, the reader loop keeps negotiating (a delivery is
+    echo-confirmed while admission is parked), every queued line is
+    admitted in order once the sink unblocks, and no
+    "Failed to process inbound IRC line" record exists at any level.
+    The line count (three) is chosen so no interleaving can drop a line:
+    one is parked inside admission, two fit the bounded queue.
+    """
+    built = build_stack(server, tls_paths, inbound_queue_size=3)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            gate = asyncio.Event()
+            built.sink.gate = gate
+            # Three lines: one parked inside the slow admission, two filling
+            # the bounded queue — no line can be dropped on any interleaving.
+            for index in range(3):
+                await server.send_privmsg(CHANNEL, "river", f"backlog {index}")
+            await wait_until(lambda: built.sink.entered >= 1, timeout=4.0)
+            await wait_until(lambda: built.session()._queue.qsize() == 2, timeout=4.0)
+            # The reader loop keeps working while admission is parked.
+            result = await built.adapter.deliver(rendered("wire still alive"))
+            assert result.confirmation_level == "remote_service"
+            gate.set()
+            await built.sink.wait(3)
+            assert [event.payload["text"] for event in built.sink.events] == [
+                "backlog 0",
+                "backlog 1",
+                "backlog 2",
+            ]
+            diagnostics = built.adapter.diagnostics()
+            assert diagnostics["failed_inbound"] == 0
+            assert diagnostics["dropped_inbound"] == 0
+        false_failures = [
+            record
+            for record in caplog.records
+            if "Failed to process inbound IRC line" in record.getMessage()
+        ]
+        assert false_failures == []
+    finally:
+        await built.adapter.stop(5.0)
