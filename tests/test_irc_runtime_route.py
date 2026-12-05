@@ -11,6 +11,7 @@ exercised exactly as deployed.
 """
 
 import asyncio
+import os
 import pathlib
 
 import pytest
@@ -22,7 +23,8 @@ from irc_helpers import (
     wait_until,
 )
 
-pytest.importorskip("medre.config.adapters.matrix_runtime")
+if not os.environ.get("MEDRE_IRC_REQUIRE_ROUTE"):
+    pytest.importorskip("medre.config.adapters.matrix_runtime")
 
 from medre.config.adapters.matrix_runtime import MatrixRuntimeConfig
 from medre.config.model import (
@@ -35,6 +37,8 @@ from medre.config.model import (
 )
 from medre.config.paths import resolve as resolve_paths
 from medre.core.events.kinds import EventKind
+from medre.core.events.metadata import EventMetadata, NativeMetadata
+from msgspec.structs import replace
 from medre.core.routing.models import Route, RouteSource, RouteTarget
 from medre.runtime.app import MedreApp, RuntimeState
 from medre.runtime.builder import RuntimeBuilder
@@ -186,6 +190,16 @@ async def test_route_message_each_way_through_the_runtime(server, tls_paths):
 
         mx = app.adapters["mx_src"]
         event = mx.make_event("hello from matrix", event_kind=EventKind.MESSAGE_TEXT)
+        event = replace(
+            event,
+            metadata=EventMetadata(
+                native=NativeMetadata(data={"matrix": {
+                    "schema_version": 1,
+                    "sender": "@river:example.org",
+                    "sender_display_name": "River",
+                }})
+            ),
+        )
         await mx.simulate_inbound(event)
         await wait_until(
             lambda: len(
@@ -204,7 +218,8 @@ async def test_route_message_each_way_through_the_runtime(server, tls_paths):
             if "PRIVMSG" in line and "hello from matrix" in line
         ]
         assert len(outbound) == 1  # exactly one wire line per delivery
-        print("MATRIX TO IRC WIRE:", outbound[0], flush=True)
+        line = outbound[0].split(" ", 1)[1] if outbound[0].startswith("@") else outbound[0]
+        assert line == f"PRIVMSG {CHANNEL} :[MA] River: hello from matrix"
 
         await server.send_privmsg(CHANNEL, "river", "hello from irc")
         await wait_until(lambda: len(mx.delivered_payloads) >= 1, timeout=10.0)
@@ -233,7 +248,9 @@ async def test_restart_against_the_same_sqlite_store_admits_no_duplicates(
         await server.send_privmsg(CHANNEL, "river", "identity line")
         mx = app.adapters["mx_src"]
         await wait_until(lambda: len(mx.delivered_payloads) >= 1, timeout=10.0)
-        replay_line = server.sent[-1]  # the exact wire line, same msgid
+        replay_line = next(
+            item for item in server.sent if item.endswith(f"PRIVMSG {CHANNEL} :identity line")
+        )
     finally:
         await app.stop()
         assert app.state is RuntimeState.STOPPED
@@ -247,13 +264,28 @@ async def test_restart_against_the_same_sqlite_store_admits_no_duplicates(
         # The network replays the identical line (same msgid tag): the
         # durable store from the first run already holds that identity, so
         # the replay must admit nothing (this fresh fake stays at zero).
+        assert replay_line is not None
+        irc = second.adapters["irc_bridge"]
+        ctx = irc.ctx
+        assert ctx is not None and ctx.admit_inbound is not None
+        admit = ctx.admit_inbound
+        observed = []
+
+        async def observe(event, provenance, attachment=None):
+            result = await admit(event, provenance, attachment=attachment)
+            observed.append(result)
+            return result
+
+        ctx.admit_inbound = observe
         await server.send_line(replay_line)
-        await asyncio.sleep(0.4)
+        await wait_until(lambda: len(observed) == 1)
+        assert observed[0].duplicate
         assert len(mx.delivered_payloads) == 0  # nothing admitted twice
         # A fresh line still flows after the restart.
         await server.send_privmsg(CHANNEL, "river", "fresh after restart")
         await wait_until(lambda: len(mx.delivered_payloads) >= 1, timeout=10.0)
         assert len(mx.delivered_payloads) == 1
+        assert "fresh after restart" in str(mx.delivered_payloads[0])
     finally:
         await second.stop()
         assert second.state is RuntimeState.STOPPED
