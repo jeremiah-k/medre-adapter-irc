@@ -459,6 +459,7 @@ class IrcClient:
         self._closed_event = asyncio.Event()
         self._failure: AdapterSendError | None = None
         self._open_future: asyncio.Future | None = None
+        self._open_task: asyncio.Task | None = None
         self._open_succeeded = False
         self._sasl_deadline_handle: asyncio.TimerHandle | None = None
         self._sasl_failure_seen = False
@@ -496,10 +497,14 @@ class IrcClient:
     async def open(self) -> None:
         """Connect, negotiate, authenticate and join — or raise.
 
-        Bounded by ``connect_timeout_seconds`` plus an adapter-owned SASL
-        deadline (pydle's SASL timer never fires, K B.4). Raises
-        :class:`AdapterPermanentError` when a retry cannot help and
-        :class:`AdapterSendError` for ordinary transport failure.
+        Bounded by ``connect_timeout_seconds``: the SDK connect (TCP and
+        TLS handshake included) and the registration both run inside that
+        deadline, so a silent SASL exchange cannot hold the connection
+        beyond it (pydle's own SASL timer never fires, K B.4 — the adapter
+        never schedules it). Raises :class:`AdapterPermanentError` when a
+        retry cannot help and :class:`AdapterSendError` for ordinary
+        transport failure. :meth:`close` cancels an in-flight connect so a
+        handshake-stalled open is released inside the caller's budget.
         """
         if self._closed:
             raise AdapterSendError("IRC connection was closed before it was opened")
@@ -508,18 +513,32 @@ class IrcClient:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._config.connect_timeout_seconds
         self._open_future = loop.create_future()
-        try:
-            await asyncio.wait_for(
-                self._client.connect(
-                    self._config.server,
-                    self._config.port,
-                    tls=True,
-                    tls_verify=True,
-                    channels=(),
-                    encoding=pydle_protocol.DEFAULT_ENCODING,
-                ),
-                self._remaining(deadline),
+        connect_task = loop.create_task(
+            self._client.connect(
+                self._config.server,
+                self._config.port,
+                tls=True,
+                tls_verify=True,
+                channels=(),
+                encoding=pydle_protocol.DEFAULT_ENCODING,
             )
+        )
+        self._open_task = connect_task
+        try:
+            try:
+                # Shielded so close() can cancel the connect alone; the
+                # timeout below cancels the shield wrapper only, and the
+                # connect is cancelled explicitly right after.
+                await asyncio.wait_for(
+                    asyncio.shield(connect_task), self._remaining(deadline)
+                )
+            except asyncio.TimeoutError:
+                connect_task.cancel()
+                try:
+                    await connect_task
+                except BaseException:
+                    pass
+                raise
             await asyncio.wait_for(self._open_future, self._remaining(deadline))
         except asyncio.TimeoutError as exc:
             await self._abort_open(
@@ -529,6 +548,13 @@ class IrcClient:
                 "IRC connection timed out before registration completed"
             ) from exc
         except asyncio.CancelledError:
+            if self._closed and self._open_task is connect_task:
+                # close() released the in-flight handshake; surface the
+                # typed outcome to the caller, never a bare cancellation.
+                await self._abort_open(
+                    "IRC connection open was cancelled", transient=True
+                )
+                raise AdapterSendError("IRC connection open was cancelled")
             await self._abort_open("IRC connection open was cancelled", transient=True)
             raise
         except ssl.SSLCertVerificationError as exc:
@@ -554,6 +580,17 @@ class IrcClient:
             return
         self._closed = True
         try:
+            connect_task = self._open_task
+            if connect_task is not None and not connect_task.done():
+                # A TCP/TLS handshake in flight holds the transport inside
+                # the SDK's connect coroutine, unreachable from here;
+                # cancellation is the only way to release it, and the
+                # unwinding connect closes the socket.
+                connect_task.cancel()
+                try:
+                    await connect_task
+                except BaseException:
+                    pass
             client = self._client
             if client.connected:
                 try:

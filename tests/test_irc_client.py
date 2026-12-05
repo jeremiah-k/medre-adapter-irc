@@ -1106,3 +1106,61 @@ async def test_no_leftover_listening_sockets():
     await assert_no_leftover_tasks()
     ports = _own_listening_ports()
     assert not ports, f"listening sockets left open: {sorted(ports)}"
+
+
+async def test_close_during_tls_handshake_is_bounded_and_clean(tls_paths):
+    """close() during a stalled handshake returns inside any sane budget.
+
+    R2 measured the pre-fix behaviour lingering about 9.7 seconds: the
+    handshake holds the transport inside the SDK's connect coroutine,
+    unreachable from close(). The client now tracks the connect task and
+    close() cancels it, so the open surfaces a typed outcome, the socket
+    is released, and no task is left behind.
+    """
+    import asyncio
+    import time
+
+    async def stalling_server(reader, writer):
+        # Accept TCP, read the ClientHello, then hold until the peer
+        # closes: the TLS handshake never completes.
+        try:
+            await reader.read(1024)
+            await reader.read(1024)
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(stalling_server, "127.0.0.1", 0)
+    try:
+        module = _load()
+        config = make_config(
+            type("Server", (), {"port": server.sockets[0].getsockname()[1]})(),
+            connect_timeout_seconds=30.0,
+        )
+        connection = module.IrcClient(config, Recorder())
+        open_task = asyncio.ensure_future(connection.open())
+        await wait_until(lambda: connection._open_task is not None, timeout=4)
+        started = time.monotonic()
+        await asyncio.wait_for(connection.close(), 2.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, elapsed
+        with pytest.raises(AdapterSendError, match="cancelled"):
+            await asyncio.wait_for(open_task, 2.0)
+        await asyncio.wait_for(connection.wait_closed(), 2.0)
+        tasks = [
+            task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+        ]
+        for _ in range(50):
+            if not tasks:
+                break
+            await asyncio.sleep(0.02)
+            tasks = [
+                task
+                for task in asyncio.all_tasks()
+                if task is not asyncio.current_task()
+            ]
+        assert tasks == [], [task.get_name() for task in tasks]
+    finally:
+        server.close()
+        await server.wait_closed()
