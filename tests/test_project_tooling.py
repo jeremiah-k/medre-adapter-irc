@@ -71,6 +71,40 @@ def test_workflow_carries_the_family_ci_contract():
     assert trunk_gate_steps >= 1
 
 
+def test_workflow_leaks_no_medre_namespaced_env_into_cli_commands():
+    """The released-core step's test gate stays out of MEDRE's env hygiene.
+
+    A test-only switch must be scoped to the pytest invocation that reads
+    it and must live outside the ``MEDRE_`` namespace: medre 0.3.2 refuses
+    any unknown ``MEDRE_*`` transport-style variable in the environment
+    ("Unsupported transport env variable(s) detected"), so exporting one
+    from the step makes the downstream `medre config check` and
+    `medre routes plan` exits 2 and the step's own grep assertions fail.
+    """
+    workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            for name in step.get("env", {}):
+                assert not name.startswith("MEDRE_"), (step.get("name"), name)
+    released_core = next(
+        step
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("name")
+        == "Qualify released-core routes and example configuration"
+    )
+    run = released_core["run"]
+    # The hard-fail gate travels with the pytest command, not the step.
+    assert (
+        "IRC_ROUTE_LANE_REQUIRED=1 python -m pytest tests/test_irc_runtime_route.py"
+        in run
+    )
+    # The example-config checks still run and still assert both route legs.
+    assert "medre config check --config examples/matrix-irc.yaml" in run
+    assert "medre routes plan --config examples/matrix-irc.yaml" in run
+    assert run.count("grep -F") == 2
+
+
 def test_core_dependency_updates_do_not_raise_an_in_range_floor() -> None:
     root = Path(__file__).resolve().parents[1]
     config = json.loads((root / "renovate.json").read_text(encoding="utf-8"))

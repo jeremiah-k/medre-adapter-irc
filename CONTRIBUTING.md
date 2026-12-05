@@ -40,11 +40,12 @@ python -m pytest -m sdk
 ```
 
 On Python 3.13, additionally install `medre-adapter-matrix==0.3.0` with
-`medre==0.3.2`, set `MEDRE_IRC_REQUIRE_ROUTE=1` and run
-`python -m pytest tests/test_irc_runtime_route.py`. This exercises both
-route legs and SQLite restart admission. Check the example with `medre
-config check --config examples/matrix-irc.yaml` and `medre routes plan
---config examples/matrix-irc.yaml` using a dummy SASL environment override.
+`medre==0.3.2`, set `IRC_ROUTE_LANE_REQUIRED=1` for the pytest command
+only, and run `python -m pytest tests/test_irc_runtime_route.py`. This
+exercises both route legs and SQLite restart admission. Check the example
+with `medre config check --config examples/matrix-irc.yaml` and
+`medre routes plan --config examples/matrix-irc.yaml`; run them without
+`MEDRE_*` variables in the environment, which medre refuses outright.
 
 Before release, qualify both directions against a real TLS IRC service
 with an independent recipient, including the negotiated echo contract,

@@ -23,7 +23,7 @@ from irc_helpers import (
     wait_until,
 )
 
-if not os.environ.get("MEDRE_IRC_REQUIRE_ROUTE"):
+if not os.environ.get("IRC_ROUTE_LANE_REQUIRED"):
     pytest.importorskip("medre.config.adapters.matrix_runtime")
 
 from medre.config.adapters.matrix_runtime import MatrixRuntimeConfig
