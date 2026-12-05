@@ -157,3 +157,57 @@ def test_native_setup_prints_guidance_without_creating_config(tmp_path):
     assert "medre run --config matrix-irc.yaml" in result.stdout
     assert "Classification: informational_only" in result.stdout
     assert not output.exists()
+
+
+def test_entry_point_loads_without_storage_side_modules_and_resolves_the_declaration():
+    """Registration pulls no storage-side modules and core resolves the real declaration.
+
+    R1's measurement: the shipped provider declaration was dead code (core
+    resolved ``_UnsupportedDeclaration``) while registration pulled
+    ``sqlite3``, ``medre.config.model``, ``medre.maintenance.stopped_declare``
+    and ``medre.maintenance.stopped_snapshot`` into every entry-point
+    discovery — heavier than the telegram and xmpp siblings. The declaration
+    now lives in its own lazily loaded module and registration imports only
+    ``medre.adapter_spec``. (``tempfile`` is preloaded by this interpreter's
+    startup, so the proof compares modules the load ADDED against a
+    pre-discovery baseline.)
+    """
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from importlib.metadata import entry_points
+
+FORBIDDEN = (
+    "sqlite3",
+    "tempfile",
+    "medre.config.model",
+    "medre.maintenance.stopped_declare",
+    "medre.maintenance.stopped_snapshot",
+    "medre.adapters.irc.config",
+    "medre.core.storage",
+)
+baseline = frozenset(sys.modules)
+entry = next(ep for ep in entry_points(group="medre.adapters") if ep.name == "irc")
+spec = entry.load()()
+assert spec.transport == "irc"
+added = set(sys.modules) - baseline
+for name in FORBIDDEN:
+    assert name not in added, f"registration imported {name}"
+assert "sqlite3" not in sys.modules
+assert "pydle" not in sys.modules
+
+from medre.maintenance.stopped_declare import declaration_from_spec
+
+declaration = declaration_from_spec(spec)
+assert declaration.provider == "irc"
+coverage = declaration.coverage(None, adapter_id="irc")
+assert coverage.files == ()
+assert coverage.state_class == "stateless_local"
+""",
+        ],
+        check=True,
+        timeout=15,
+    )
