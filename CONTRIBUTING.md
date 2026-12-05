@@ -45,7 +45,14 @@ only, and run `python -m pytest tests/test_irc_runtime_route.py`. This
 exercises both route legs and SQLite restart admission. Check the example
 with `medre config check --config examples/matrix-irc.yaml` and
 `medre routes plan --config examples/matrix-irc.yaml`; run them without
-`MEDRE_*` variables in the environment, which medre refuses outright.
+`MEDRE_*` variables in the environment, which medre refuses outright. The
+example carries no Matrix token, and released core fills an empty
+`access_token` from `$XDG_CONFIG_HOME/medre/credentials/matrix.json`
+during validation — before environment overrides apply — so run the two
+example checks with a clean `HOME` (or `XDG_CONFIG_HOME` pointing at an
+empty directory, or a throwaway sidecar with a generated token, exactly
+as the CI step does). Otherwise they pass silently against your own
+Matrix credentials sidecar.
 
 Before release, qualify both directions against a real TLS IRC service
 with an independent recipient, including the negotiated echo contract,

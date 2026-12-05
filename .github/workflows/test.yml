@@ -62,6 +62,15 @@ jobs:
           python -m pip check
           IRC_ROUTE_LANE_REQUIRED=1 python -m pytest tests/test_irc_runtime_route.py
           export MEDRE_HOME="$RUNNER_TEMP/irc-example"
+          # The example carries no Matrix token: released core 0.3.2 fills an
+          # empty access_token from the sidecar
+          # $XDG_CONFIG_HOME/medre/credentials/matrix.json during validation
+          # (before environment overrides apply). Point XDG_CONFIG_HOME at a
+          # throwaway store with a runtime-generated token so the check can
+          # never read a developer's or runner's real credential store.
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/irc-example-config"
+          mkdir -p "$XDG_CONFIG_HOME/medre/credentials"
+          python -c 'import json, secrets, sys; json.dump({"access_token": "syt_" + secrets.token_hex(32)}, open(sys.argv[1], "w"))' "$XDG_CONFIG_HOME/medre/credentials/matrix.json"
           medre config check --config examples/matrix-irc.yaml
           medre routes plan --config examples/matrix-irc.yaml | tee route-plan.txt
           grep -F 'source_channel=!room:example.org, dest_channel=#medre' route-plan.txt
