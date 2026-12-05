@@ -214,8 +214,8 @@ class _MedreClient(pydle.Client):
         The wire bytes are never touched — only the log rendering is.
         """
         parts = line.split(" ")
-        if parts and parts[0] == "AUTHENTICATE" and len(parts) > 1:
-            if parts[1] not in ("PLAIN", "EXTERNAL", "+", "*"):
+        if parts and len(parts) > 1 and parts[0] in ("AUTHENTICATE", "PASS"):
+            if parts[0] == "PASS" or parts[1] not in ("PLAIN", "EXTERNAL", "+", "*"):
                 parts[1] = _MedreClient._REDACTED
             return " ".join(parts)
         return line

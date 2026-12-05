@@ -18,6 +18,7 @@ from irc_helpers import (
     client_tls_context_factory,
     generate_certificate,
     openssl_available,
+    silence_wire_logging,
     wait_until,
 )
 from medre.core.contracts import AdapterSendError
@@ -26,7 +27,7 @@ from medre.adapters.irc.config import IrcConfig
 
 pytestmark = pytest.mark.sdk
 
-logging.getLogger("pydle").setLevel(logging.CRITICAL)
+silence_wire_logging()
 
 TLS_WORDING = (
     "IRC TLS certificate verification failed; check the server certificate or CA bundle"
@@ -929,6 +930,9 @@ async def test_sasl_payload_never_reaches_the_debug_log(server, tls_paths, caplo
         assert blob not in message
     authenticate_lines = [message for message in outgoing if "AUTHENTICATE" in message]
     assert any("[redacted]" in message for message in authenticate_lines)
+    # A PASS line would carry the credential verbatim; the rendering is
+    # masked at the same single emission site (R2 P1-B).
+    assert connection._client._redact_outgoing("PASS hunter2") == "PASS [redacted]"
     await connection.close()
 
 
