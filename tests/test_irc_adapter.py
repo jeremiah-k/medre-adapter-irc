@@ -437,3 +437,12 @@ async def test_untagged_identical_live_lines_are_not_conflated():
     await instance._admit_line(wire_line())
     assert len(admitted) == 2
     assert admitted[0][0].event_id != admitted[1][0].event_id
+
+
+async def test_duplicate_admission_is_counted_in_diagnostics():
+    """A dropped replay identity is visible in diagnostics (N-3)."""
+    instance, admitted = accepting_adapter()
+    await instance._admit_line(wire_line(msgid="dup-1"))
+    await instance._admit_line(wire_line(msgid="dup-1"))
+    assert len(admitted) == 1  # the duplicate was dropped, not admitted
+    assert instance.diagnostics()["duplicate_inbound"] == 1

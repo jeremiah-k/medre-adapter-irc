@@ -167,8 +167,15 @@ class IrcConfig:
             raise ValueError("channels must contain at least one IRC channel")
         for address in addresses:
             parse_address(address)
-        if len({channel_key(address) for address in addresses}) != len(addresses):
-            raise ValueError("channels contains the same channel twice")
+        seen_keys: dict[str, str] = {}
+        for address in addresses:
+            key = channel_key(address)
+            if key in seen_keys:
+                raise ValueError(
+                    "channels contains the same channel twice: "
+                    f"{seen_keys[key]} and {address} both fold to {key}"
+                )
+            seen_keys[key] = address
         for name in (
             "connect_timeout_seconds",
             "reconnect_delay_seconds",

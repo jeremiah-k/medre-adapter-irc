@@ -90,6 +90,15 @@ def test_duplicate_channels_are_detected_across_case_folding():
         config.validate()
 
 
+def test_duplicate_channel_error_names_the_pair():
+    """The refusal names both spellings and their folded key (T-2)."""
+    config = IrcConfig("bridge", "irc.example.org", ("#medre", "#MEDRE"))
+    with pytest.raises(
+        ValueError, match=r"#medre and #MEDRE both fold to #medre"
+    ):
+        config.validate()
+
+
 def test_channels_colliding_only_under_rfc1459_folding_are_refused():
     """``#a[b]`` folds onto ``#a{b}`` under RFC1459: one channel, not two.
 

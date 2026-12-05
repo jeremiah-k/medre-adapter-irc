@@ -81,6 +81,8 @@ class IrcAdapter(AdapterContract):
         self._session_factory = session_factory
         self._accepting = False
         self._lifetime: object | None = None
+        # Duplicate inbound identities dropped at the durable seam (N-3).
+        self._duplicate_inbound = 0
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import IrcSession
@@ -159,8 +161,9 @@ class IrcAdapter(AdapterContract):
             await self.admit_inbound(event, provenance)
         except DuplicateEventError:
             # A replayed line (same msgid or same synthetic identity across
-            # a reconnect) was already admitted; the duplicate is dropped.
-            pass
+            # a reconnect) was already admitted; the duplicate is dropped
+            # and counted so an operator can see the dedup working (N-3).
+            self._duplicate_inbound += 1
 
     def _configured_spelling(self, channel: str) -> str | None:
         """The configured spelling of a wire channel, or None if unlisted."""
@@ -280,5 +283,6 @@ class IrcAdapter(AdapterContract):
             "failed_inbound": counters.get("failed_inbound", 0),
             "filtered_inbound": counters.get("filtered_inbound", 0),
             "invalid_time_tag": counters.get("invalid_time_tag", 0),
+            "duplicate_inbound": self._duplicate_inbound,
             "reconnects": counters.get("reconnects", 0),
         }

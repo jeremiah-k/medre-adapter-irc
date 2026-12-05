@@ -179,7 +179,9 @@ async def test_backoff_doubles_and_clamps_at_the_maximum():
     third_gap = starts[3] - closes[2]  # 0.20 clamped to 0.10
     assert first_gap >= 0.05
     assert second_gap >= 0.10
-    assert third_gap >= 0.10, "the fourth slot must clamp to the maximum"
+    assert (
+        0.10 <= third_gap < 0.20
+    ), "the fourth slot must clamp to the maximum, with no overshoot"
     assert session.reconnects >= 3
     await session.stop()
 
