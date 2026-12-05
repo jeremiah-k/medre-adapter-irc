@@ -1,0 +1,58 @@
+"""Loopback fake IRC server and drivers for the IRC client tests.
+
+Importing this package never imports the adapter or pydle; it is plain
+asyncio/stdlib test infrastructure used only by the ``sdk`` lane.
+"""
+
+from .server import (
+    DEFAULT_ADVERTISED_CAPS,
+    FakeIrcServer,
+    build_server_tls_context,
+    generate_certificate,
+    openssl_available,
+)
+
+__all__ = [
+    "DEFAULT_ADVERTISED_CAPS",
+    "FakeIrcServer",
+    "build_server_tls_context",
+    "client_tls_context_factory",
+    "generate_certificate",
+    "openssl_available",
+    "wait_until",
+]
+
+
+def client_tls_context_factory(cert_path: str):
+    """Return a factory building a client TLS context that trusts *cert_path*.
+
+    The adapter's TLS always verifies (``tls_verify=True`` against the
+    system store in production); the factory seam lets the tests trust the
+    throwaway self-signed certificate of the fake server instead.
+    """
+    import ssl
+
+    def factory() -> ssl.SSLContext:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cert_path)
+        return context
+
+    return factory
+
+
+async def wait_until(
+    predicate, *, timeout: float = 5.0, interval: float = 0.02
+) -> None:
+    """Await until *predicate* is truthy, polling on the running loop.
+
+    Deterministic alternative to fixed sleeps: the predicate is evaluated as
+    soon as the loop schedules the poll, so tests stay fast without racing.
+    """
+    import asyncio
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("condition was not met in time")
+        await asyncio.sleep(interval)
