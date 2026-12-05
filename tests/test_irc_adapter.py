@@ -68,16 +68,25 @@ def wire_line(**overrides) -> InboundLine:
 async def test_start_without_plain_password_is_refused_without_secret():
     instance = adapter(sasl_password="")
     context, _ = make_context()
-    with pytest.raises(RuntimeError, match="requires sasl_username and sasl_password"):
+    with pytest.raises(RuntimeError) as excinfo:
         await instance.start(context)
-    assert SECRET not in "IRC SASL PLAIN requires sasl_username and sasl_password"
+    assert "requires sasl_username and sasl_password" in str(excinfo.value)
+    # The refusal quotes the configuration state, never the configured
+    # secret. This asserts the RAISED message: R1's leak mutation (the
+    # adapter interpolating the secret into this exact RuntimeError)
+    # survives a literal-vs-literal comparison but fails here.
+    assert SECRET not in str(excinfo.value)
 
 
 async def test_start_without_plain_username_is_refused():
-    instance = adapter(sasl_username="")
+    instance = adapter(sasl_username="")  # sasl_password stays the configured SECRET
     context, _ = make_context()
-    with pytest.raises(RuntimeError, match="requires sasl_username and sasl_password"):
+    with pytest.raises(RuntimeError) as excinfo:
         await instance.start(context)
+    assert "requires sasl_username and sasl_password" in str(excinfo.value)
+    # The configured password is present in this scenario, so a leak into
+    # the refusal reason is observable here (R1 H9 M1).
+    assert SECRET not in str(excinfo.value)
 
 
 async def test_start_external_requires_certificate_path():

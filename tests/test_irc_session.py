@@ -334,7 +334,32 @@ async def test_stop_closes_connection_exactly_once_when_runner_is_mid_reconnect(
     connection = factory.connections[0]
     connection.closed.set()
     await eventually(lambda: session.state == "degraded")
-    await session.stop(timeout=1.0)
+    # Pin the cancel ORDER (R1 H9: swapping the tuple survived the whole
+    # suite): the reconnect runner owns connection replacement, so its
+    # cancellation must be requested before the worker's.
+    order: list[str] = []
+    runner = session._runner
+    worker = session._worker
+    assert runner is not None and worker is not None
+    original_runner_cancel = runner.cancel
+    original_worker_cancel = worker.cancel
+
+    def instrumented_runner_cancel(*args: object) -> None:
+        order.append("runner")
+        original_runner_cancel(*args)
+
+    def instrumented_worker_cancel(*args: object) -> None:
+        order.append("worker")
+        original_worker_cancel(*args)
+
+    runner.cancel = instrumented_runner_cancel  # type: ignore[method-assign]
+    worker.cancel = instrumented_worker_cancel  # type: ignore[method-assign]
+    try:
+        await session.stop(timeout=1.0)
+    finally:
+        runner.cancel = original_runner_cancel  # type: ignore[method-assign]
+        worker.cancel = original_worker_cancel  # type: ignore[method-assign]
+    assert order.index("runner") < order.index("worker"), order
     assert connection.close_count == 1, "close is awaited exactly once"
     assert len(factory.connections) == 1, "no replacement may appear after cancel"
     assert session._phase is _SessionPhase.STOPPED
