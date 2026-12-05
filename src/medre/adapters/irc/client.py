@@ -70,6 +70,12 @@ _SUPPORTED_CASEMAPPINGS = frozenset({"rfc1459", "ascii"})
 # cancelling them so no task is ever left behind.
 _READ_LOOP_GRACE_SECONDS = 2.0
 _HANDLER_GRACE_SECONDS = 2.0
+# A stop must never be extendable by a stalled drain or a peer that never
+# completes the TCP/TLS close (N-2): pydle's SEND_TIMEOUT is 30 s, far
+# beyond the session's five-second stop budget, so the QUIT attempt and
+# the final wait_closed each get their own bounded grace.
+_QUIT_GRACE_SECONDS = 1.0
+_SOCKET_CLOSE_GRACE_SECONDS = 2.0
 
 
 def _split_source(source: str) -> tuple[str | None, str | None, str | None]:
@@ -853,7 +859,13 @@ class IrcClient:
             if client.connected and client.registered and not self._quit_attempted:
                 self._quit_attempted = True
                 try:
-                    await client.quit()
+                    await asyncio.wait_for(client.quit(), _QUIT_GRACE_SECONDS)
+                except asyncio.TimeoutError:
+                    logger.debug(
+                        "IRC QUIT drain did not finish within %.1f s; "
+                        "continuing the close without it",
+                        _QUIT_GRACE_SECONDS,
+                    )
                 except (AttributeError, TimeoutError, OSError) as exc:
                     logger.debug(
                         "IRC QUIT during close hit a dead socket: %s", type(exc).__name__
@@ -868,7 +880,18 @@ class IrcClient:
             if writer is not None:
                 writer.close()
                 try:
-                    await writer.wait_closed()
+                    await asyncio.wait_for(
+                        writer.wait_closed(), _SOCKET_CLOSE_GRACE_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    # A peer that never completes the close cannot hold the
+                    # session past its budget: record the abandonment and
+                    # move on (N-2).
+                    logger.debug(
+                        "IRC socket close did not finish within %.1f s; "
+                        "abandoned",
+                        _SOCKET_CLOSE_GRACE_SECONDS,
+                    )
                 except OSError as exc:
                     if not writer.is_closing():
                         raise

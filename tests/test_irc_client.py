@@ -1477,6 +1477,57 @@ async def test_adapter_subset_request_when_server_offers_less(tls_paths):
         await instance.stop()
 
 
+class _BlackHoleWriter:
+    """A writer that accepts bytes but never drains and never closes."""
+
+    def __init__(self) -> None:
+        self.written: list[bytes] = []
+
+    def write(self, data) -> None:
+        self.written.append(bytes(data))
+
+    async def drain(self) -> None:
+        await asyncio.sleep(3600)
+
+    def close(self) -> None:
+        pass
+
+    def is_closing(self) -> bool:
+        return True
+
+    async def wait_closed(self) -> None:
+        await asyncio.sleep(3600)
+
+
+async def test_close_bounds_a_black_holed_socket(server, tls_paths):
+    """A stalled drain or a peer that never closes cannot extend the close.
+
+    pydle's SEND_TIMEOUT is 30 s and StreamWriter.wait_closed waits for the
+    peer to complete the TCP close: either could hold a stop past the
+    session's five-second budget (N-2). Both awaits are bounded on the
+    close path; the close finishes and the connection ends closed.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    stub = _BlackHoleWriter()
+    original = connection._client.connection.writer
+    connection._client.connection.writer = stub
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await asyncio.wait_for(connection.close(), 9.0)
+    elapsed = loop.time() - started
+    assert elapsed < 8.0, f"close took {elapsed:.2f}s with a black-holed socket"
+    assert connection._closed_event.is_set()
+    # The stub never sent a FIN: end the real socket so the server retires.
+    connection._client.connection.writer = original
+    original.close()
+    try:
+        await asyncio.wait_for(original.wait_closed(), 2.0)
+    except TimeoutError:
+        pass
+    await assert_no_leftover_tasks(server)
+
+
 class _DrainExplodingWriter:
     """A transport writer whose drain always fails, like a reset socket."""
 
