@@ -97,6 +97,17 @@ class IrcRenderer:
             ) from None
 
         text = extract_event_text(event)
+        # One wire line per delivery: flatten line breaks to single spaces
+        # and drop NUL BEFORE the attribution prefix and the byte budget
+        # arithmetic, so what core approved is exactly what goes on the
+        # wire. The connection still refuses any control character that
+        # reaches it, as the backstop behind this guarantee.
+        text = (
+            text.replace("\r\n", " ")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\x00", "")
+        )
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
         prefix_template = adapter_config.relay_prefix

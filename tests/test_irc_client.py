@@ -827,23 +827,28 @@ async def test_send_refuses_oversize_body(server, tls_paths):
     await connection.close()
 
 
-async def test_send_neutralises_line_break_injection(server, tls_paths):
-    """A CR/LF in canonical text must never inject a second IRC command.
+async def test_send_refuses_line_break_injection(server, tls_paths):
+    """A CR/LF still reaching the connection is refused before any write.
 
-    pydle's construct refuses CR/LF/NUL outright (FORBIDDEN_CHARACTERS,
-    rfc1459 protocol.py:55, enforced in RFC1459Message.construct), so the
-    client flattens them to spaces and relays exactly one PRIVMSG.
+    The renderer flattens line breaks before the byte arithmetic, so a
+    rendered body is one safe line. The connection is the backstop behind
+    that guarantee: it refuses — never rewrites — any body carrying CR, LF
+    or NUL, because such bytes would let a bridged message inject a second
+    IRC command (pydle's construct refuses them too, FORBIDDEN_CHARACTERS,
+    rfc1459 protocol.py:55).
     """
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
     del server.received[:]
-    result = await connection.send(_outbound("#medre", "hello\r\nQUIT :injected"))
+    for body in ("hello\r\nQUIT :injected", "nul\x00byte", "cr\rlf"):
+        with pytest.raises(Exception) as excinfo:
+            await connection.send(_outbound("#medre", body))
+        assert excinfo.type.__name__ == "AdapterPermanentError"
+        assert "control characters" in str(excinfo.value)
+    assert server.received == []  # nothing was ever written
+    assert connection.failed is False  # the refusal is per-delivery, not fatal
+    result = await connection.send(_outbound("#medre", "still fine"))
     assert result is None or isinstance(result, str)
-    privmsgs = [line for line in server.received if " PRIVMSG " in line]
-    assert len(privmsgs) == 1, server.received
-    assert not [line for line in server.received if line.startswith("QUIT")]
-    assert privmsgs[0].endswith("PRIVMSG #medre :hello QUIT :injected")
-    assert connection.failed is False
     await connection.close()
 
 

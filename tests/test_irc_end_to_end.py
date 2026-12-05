@@ -30,7 +30,11 @@ from irc_helpers import (
     openssl_available,
     wait_until,
 )
-from medre.core.contracts import AdapterSendError, DuplicateEventError
+from medre.core.contracts import (
+    AdapterPermanentError,
+    AdapterSendError,
+    DuplicateEventError,
+)
 from medre.core.contracts.adapter import AdapterContext
 from medre.core.rendering.renderer import RenderingResult
 
@@ -482,18 +486,60 @@ async def test_stop_budget_quits_last_and_drops_queued_lines_honestly(
 # ---------------------------------------------------------------------------
 
 
-async def test_multiline_body_renders_one_wire_line(stack):
+async def test_multiline_body_renders_one_wire_line(stack, render_context):
+    """A multi-line canonical text relays as exactly one flattened wire line.
+
+    The real renderer flattens line breaks before the attribution prefix
+    and the byte budget, then the delivery crosses the real session and
+    client as exactly one PRIVMSG; the injection-shaped tail exists only
+    inside that one body.
+    """
+    from medre.adapters.irc.events import message_event
+    from medre.adapters.irc.renderer import IrcRenderer
+
     await stack.adapter.start(stack.ctx)
     assert await healthy_within(stack) == "healthy"
-    result = await stack.adapter.deliver(rendered("hello\r\nQUIT :injected"))
-    assert result.confirmation_level == "remote_service"
+    event = message_event(
+        "matrix-src",
+        channel="#room",
+        message_id="multiline-1",
+        text="hello\r\nQUIT :injected",
+        timestamp=datetime.now(UTC),
+        nick="River",
+    )
+    renderer = IrcRenderer(configs={"irc-e2e": stack.config})
+    result = await renderer.render(
+        event, render_context(target_adapter="irc-e2e", target_channel=CHANNEL)
+    )
+    assert "\n" not in result.payload["text"] and "\r" not in result.payload["text"]
+    delivered = await stack.adapter.deliver(result)
+    assert delivered.confirmation_level == "remote_service"
     wire = client_privmsgs(stack.server)
     assert len(wire) == 1
-    assert wire[0].endswith("PRIVMSG #medre :hello QUIT :injected")
+    assert wire[0].endswith("PRIVMSG #medre :River: hello QUIT :injected")
     # The injected text exists only inside the one body: no second command
     # was ever placed on the wire.
     quit_lines = [line for line in stack.server.received if "QUIT" in line]
     assert quit_lines == [wire[0]]
+
+
+async def test_control_characters_reaching_delivery_are_refused_before_the_wire(stack):
+    """The client is the backstop: CR/LF/NUL in a delivery are refused, never written.
+
+    A caller that bypasses the renderer (a raw RenderingResult here) cannot
+    put a control character on the wire: the session/client refuses the
+    delivery permanently before any write and the stack stays usable.
+    """
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    for body in ("hello\r\nQUIT :injected", "nul\x00byte"):
+        with pytest.raises(AdapterPermanentError) as excinfo:
+            await stack.adapter.deliver(rendered(body))
+        assert "control characters" in str(excinfo.value)
+    assert client_privmsgs(stack.server) == []
+    assert await stack.adapter.health_check()
+    result = await stack.adapter.deliver(rendered("still fine"))
+    assert result.confirmation_level == "remote_service"
 
 
 # ---------------------------------------------------------------------------

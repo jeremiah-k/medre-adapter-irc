@@ -386,6 +386,11 @@ class IrcSession:
         self._next_send_at = loop.time() + self.config.send_pace_seconds
         try:
             return await connection.send(line)
+        except AdapterPermanentError:
+            # The connection's permanent refusals (oversize, control
+            # characters) must surface as permanent: a transient mapping
+            # here would retry a delivery that can never succeed.
+            raise
         except Exception:
             raise AdapterSendError("IRC transport write failed") from None
 

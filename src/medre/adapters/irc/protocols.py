@@ -60,9 +60,11 @@ class OutboundLine:
     """One rendered body to write as exactly one ``PRIVMSG``.
 
     ``target`` must be an allowed channel in its configured spelling and
-    ``text`` the attribution-prefixed body. The renderer guarantees the byte
-    budget; the connection must refuse an oversize body before writing
-    rather than split it.
+    ``text`` the attribution-prefixed body. The renderer flattens CR, LF
+    and NUL to single spaces (dropping NUL) before the byte arithmetic, so
+    a rendered body is always one line on the wire. The connection must
+    refuse — never rewrite — any body that still carries CR, LF or NUL,
+    and must refuse an oversize body before writing rather than split it.
     """
 
     target: str

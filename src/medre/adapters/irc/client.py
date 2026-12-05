@@ -110,26 +110,6 @@ def _is_action(text: str) -> bool:
     )
 
 
-def _sanitise_body(text: str) -> str:
-    """Flatten one canonical body into one safe IRC line payload.
-
-    A CR, LF or NUL reaching the wire would let a bridged message inject a
-    second IRC command. pydle's construct raises ``ProtocolViolation`` for
-    exactly these characters (``FORBIDDEN_CHARACTERS = {"\\r", "\\n",
-    "\\0"}``, rfc1459 ``protocol.py:55``, enforced in ``RFC1459Message.
-    construct`` in ``features/rfc1459/parsing.py:139-150``), so the wire is
-    never corrupted — but the delivery would die as an untyped error. The
-    client flattens line breaks to spaces (NUL removed) so a multi-line
-    canonical message still relays as exactly one PRIVMSG.
-    """
-    return (
-        text.replace("\r\n", " ")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .replace("\x00", "")
-    )
-
-
 @dataclass
 class _PendingEcho:
     """One in-flight write waiting for its server echo."""
@@ -598,18 +578,26 @@ class IrcClient:
     async def send(self, line: OutboundLine) -> str | None:
         """Write exactly one PRIVMSG; return the echo ``msgid`` or None.
 
-        The body is sanitised first (line breaks flattened, NUL removed) so
-        a canonical text can never inject a second IRC command. The echo
-        must be observed inside ``echo_window_seconds``; a missing echo
-        returns None after the write and never invents an identity.
+        The body must already be one safe line (the renderer flattens line
+        breaks); any CR, LF or NUL still reaching this point is refused
+        before any write, never rewritten. The echo must be observed inside
+        ``echo_window_seconds``; a missing echo returns None after the
+        write and never invents an identity.
         """
         if self._closed or not self._client.connected or not self._open_succeeded:
             raise AdapterSendError("IRC connection is not available for sending")
-        text = _sanitise_body(line.text)
-        if not text or not text.strip():
+        text = line.text
+        if any(character in text for character in ("\r", "\n", "\x00")):
+            # The renderer flattens line breaks before the byte arithmetic;
+            # anything that still carries a control character here would let
+            # a bridged message inject a second IRC command (pydle's
+            # construct raises ProtocolViolation for exactly these bytes,
+            # rfc1459 protocol.py:55), so refuse before any write.
             raise AdapterPermanentError(
-                "IRC message text must not be empty after sanitisation"
+                "IRC wire line must not contain control characters"
             )
+        if not text or not text.strip():
+            raise AdapterPermanentError("IRC message text must not be empty")
         wire = (f"@{CLIENT_ONLY_TAG}=1 PRIVMSG {line.target} :{text}").encode("utf-8")
         if len(wire) + 2 > IRC_LINE_BYTES:
             raise AdapterPermanentError(

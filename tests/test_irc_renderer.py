@@ -237,3 +237,24 @@ def test_config_relay_prefix_template_validation(config):
 def test_renderer_requires_a_registered_config():
     with pytest.raises(ValueError, match="at least one adapter config"):
         IrcRenderer(configs={})
+
+
+async def test_multiline_body_flattens_to_one_line_within_budget(
+    renderer, render_context
+):
+    """The renderer flattens CR/LF/NUL before prefix and byte arithmetic.
+
+    One wire line per delivery: a canonical text carrying line breaks
+    renders as a single line, the budget arithmetic runs on the flattened
+    bytes, and nothing carries a control character to the connection.
+    """
+    event = replace_event(message(), payload={"text": "hello\r\nQUIT :injected\x00"})
+    result = await render(renderer, render_context(), event)
+    assert result.payload["text"] == "[MA] River: hello QUIT :injected"
+    assert not any(
+        character in result.payload["text"] for character in ("\r", "\n", "\x00")
+    )
+    assert (
+        len(result.payload["text"].encode("utf-8")) <= result.metadata["max_text_bytes"]
+    )
+    assert result.metadata["truncated"] is False
