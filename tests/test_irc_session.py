@@ -1,0 +1,429 @@
+"""IRC session lifecycle, bounded ingress and paced egress (SDK-free).
+
+Every test drives the frozen ``IrcConnection`` seam through the
+instrumented double from ``irc_session_helpers``; lifecycle order is
+asserted from the double's ``(event, loop_time)`` log, never from sleeps.
+"""
+
+import asyncio
+import logging
+
+import pytest
+from irc_session_helpers import Factory, eventually, make_config
+from medre.core.contracts.adapter import AdapterPermanentError, AdapterSendError
+
+from medre.adapters.irc.protocols import InboundLine, OutboundLine
+from medre.adapters.irc.session import IrcSession, _SessionPhase
+
+PERMANENT = AdapterPermanentError(
+    "IRC SASL authentication failed; check sasl_username and sasl_password"
+)
+
+
+def line(**overrides) -> InboundLine:
+    values: dict[str, object] = {"channel": "#medre", "nick": "alice", "text": "hi"}
+    values.update(overrides)
+    return InboundLine(**values)
+
+
+def outbound(text: str) -> OutboundLine:
+    return OutboundLine(target="#medre", text=text)
+
+
+def make_session(factory, config=None, receive=None) -> IrcSession:
+    if receive is None:
+
+        async def receive(item):  # pragma: no cover - default sink
+            pass
+
+    return IrcSession(config or make_config(), receive, connection_factory=factory)
+
+
+def log_times(log, name):
+    return [t for event, t in log if event == name]
+
+
+# ---------------------------------------------------------------------------
+# start: NEW/STARTING -> ACTIVE, bounded by connect_timeout_seconds
+# ---------------------------------------------------------------------------
+
+
+async def test_start_reaches_active_and_reports_healthy():
+    factory = Factory()
+    session = make_session(factory)
+    assert await session.health() == "unknown"
+    await session.start()
+    assert session._phase is _SessionPhase.ACTIVE
+    assert session.state == "healthy"
+    assert await session.health() == "healthy"
+    assert session.reconnects == 0
+    await session.stop()
+    assert await session.health() == "unknown"
+
+
+async def test_second_concurrent_start_is_refused():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Slow(Factory):
+        def __call__(self, config, enqueue):
+            connection = Factory.__call__(self, config, enqueue)
+            original = connection.open
+
+            async def open():
+                entered.set()
+                await release.wait()
+                await original()
+
+            connection.open = open
+            return connection
+
+    factory = Slow()
+    session = make_session(factory)
+    first = asyncio.create_task(session.start())
+    await eventually(entered.is_set)
+    with pytest.raises(RuntimeError, match="already active"):
+        await session.start()
+    assert len(factory.connections) == 1
+    release.set()
+    await first
+    await session.stop()
+
+
+async def test_start_timeout_raises_adapter_send_error_and_cleans_up():
+    factory = Factory(open_delay=5.0)
+    session = make_session(factory, make_config(connect_timeout_seconds=0.05))
+    with pytest.raises(AdapterSendError, match="Timed out waiting for IRC"):
+        await session.start()
+    # Bounded startup stop retired the in-flight connection: closed once.
+    assert factory.connections[0].close_count == 1
+    assert session._phase is _SessionPhase.STOPPED
+    assert await session.health() == "unknown"
+
+
+async def test_permanent_failure_is_terminal_no_replacement_start_raises_reason():
+    factory = Factory(open_error=PERMANENT)
+    session = make_session(factory)
+    with pytest.raises(AdapterPermanentError, match="SASL authentication failed"):
+        await session.start()
+    assert len(factory.connections) == 1, "a terminal failure must not be replaced"
+    assert await session.health() == "failed"
+    assert session.reconnects == 0
+
+
+async def test_midrun_permanent_failure_stops_replacement_and_reports_failed():
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+    connection._failed = True
+    connection.closed.set()
+    await eventually(lambda: session.state == "failed")
+    assert len(factory.connections) == 1, "failed=True never self-corrects"
+    assert session.reconnects == 0
+    assert await session.health() == "failed"
+    await session.stop()
+    assert await session.health() == "failed"
+
+
+# ---------------------------------------------------------------------------
+# reconnect: bounded exponential backoff, counted, sends refuse while down
+# ---------------------------------------------------------------------------
+
+
+async def test_connection_loss_replaces_connection_with_bounded_backoff():
+    log: list = []
+    factory = Factory(log=log)
+    config = make_config(reconnect_delay_seconds=0.05, reconnect_max_delay_seconds=0.1)
+    session = make_session(factory, config)
+    await session.start()
+    assert session.state == "healthy"
+    factory.connections[0].closed.set()
+    await eventually(lambda: len(factory.connections) >= 2)
+    await eventually(lambda: session.state == "healthy")
+    assert session.reconnects == 1
+    # First backoff slot equals the configured base delay.
+    gap = log_times(log, "open_start")[1] - log_times(log, "close_end")[0]
+    assert gap >= 0.05
+    # Sends while disconnected are refused transiently, never queued.
+    factory.connections[1].closed.set()
+    await eventually(lambda: session.state == "degraded")
+    with pytest.raises(AdapterSendError, match="not ready"):
+        await session.send(outbound("too late"))
+    assert factory.connections[1].send_calls == []
+    await session.stop()
+
+
+async def test_backoff_doubles_and_clamps_at_the_maximum():
+    # k counts consecutive reconnection attempts that never reached
+    # registered-and-joined; a successful open resets k, so doubling is
+    # proven against a network that accepts the first registration and
+    # then refuses every replacement.
+    log: list = []
+    factory = Factory(
+        log=log,
+        first_open_succeeds=True,
+        open_error=AdapterSendError("IRC connection refused"),
+    )
+    config = make_config(reconnect_delay_seconds=0.05, reconnect_max_delay_seconds=0.1)
+    session = make_session(factory, config)
+    await session.start()
+    factory.connections[0].closed.set()
+    for expected_connections in (3, 4, 5):
+        await eventually(lambda n=expected_connections: len(factory.connections) >= n)
+    await eventually(lambda: session.state == "degraded")
+    starts = log_times(log, "open_start")
+    closes = log_times(log, "close_end")
+    first_gap = starts[1] - closes[0]  # base delay: 0.05
+    second_gap = starts[2] - closes[1]  # doubled: 0.10
+    third_gap = starts[3] - closes[2]  # 0.20 clamped to 0.10
+    assert first_gap >= 0.05
+    assert second_gap >= 0.10
+    assert 0.10 <= third_gap < 0.20, "the fourth slot must clamp to the maximum"
+    assert session.reconnects >= 3
+    await session.stop()
+
+
+# ---------------------------------------------------------------------------
+# ingress: bounded queue, overflow drop, own/action filter, admission counting
+# ---------------------------------------------------------------------------
+
+
+async def test_queue_overflow_drops_and_counts_with_warning(caplog):
+    release = asyncio.Event()
+    received = []
+
+    async def receive(item):
+        await release.wait()
+        received.append(item)
+
+    factory = Factory()
+    session = make_session(factory, make_config(inbound_queue_size=2), receive)
+    await session.start()
+    session._enqueue(line(text="first"))
+    await eventually(lambda: session._queue.qsize() == 0 and bool(received) is False)
+    # The worker is now blocked inside receive; the queue can be filled.
+    session._enqueue(line(text="q1"))
+    session._enqueue(line(text="q2"))
+    with caplog.at_level(logging.WARNING, logger="medre.adapters.irc.session"):
+        session._enqueue(line(text="q3"))
+    assert session.dropped_inbound == 1
+    assert any(
+        record.getMessage() == "IRC inbound queue is full; message was not admitted"
+        for record in caplog.records
+    )
+    release.set()
+    await eventually(lambda: len(received) == 3)
+    assert [item.text for item in received] == ["first", "q1", "q2"]
+    await session.stop()
+
+
+async def test_own_and_action_lines_are_filtered_before_admission():
+    received = []
+
+    async def receive(item):
+        received.append(item)
+
+    factory = Factory()
+    session = make_session(factory, receive=receive)
+    await session.start()
+    session._enqueue(line(nick="medre", text="own echo", own=True))
+    session._enqueue(line(text="/me smiles", action=True))
+    assert session.filtered_inbound == 2
+    assert received == []
+    session._enqueue(line(text="real"))
+    await eventually(lambda: len(received) == 1)
+    assert received[0].text == "real"
+    await session.stop()
+
+
+async def test_failed_admission_is_counted_never_silently_lost():
+    async def receive(item):
+        raise RuntimeError("core storage unavailable")
+
+    factory = Factory()
+    session = make_session(factory, receive=receive)
+    await session.start()
+    session._enqueue(line(text="will fail"))
+    await eventually(lambda: session.failed_inbound == 1)
+    assert session.dropped_inbound == 0
+    await session.stop()
+
+
+async def test_degraded_health_while_an_allowed_channel_is_unjoined():
+    factory = Factory(healthy=False)
+    session = make_session(factory)
+    await session.start()
+    assert await session.health() == "degraded"
+    await session.stop()
+    assert await session.health() == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# egress: budget re-check, pace gate, honest transport refusals
+# ---------------------------------------------------------------------------
+
+
+async def test_send_refuses_oversize_body_before_any_write():
+    factory = Factory()
+    session = make_session(factory, make_config(max_text_bytes=400))
+    await session.start()
+    with pytest.raises(AdapterPermanentError, match="at most 400 bytes"):
+        await session.send(outbound("x" * 401))
+    with pytest.raises(AdapterPermanentError, match="nonempty"):
+        await session.send(outbound(""))
+    assert factory.connections[0].send_calls == []
+    await session.stop()
+
+
+async def test_send_paces_lines_at_least_send_pace_seconds_apart():
+    log: list = []
+    factory = Factory(log=log)
+    session = make_session(factory, make_config(send_pace_seconds=0.05))
+    await session.start()
+    first = await session.send(outbound("one"))
+    second = await session.send(outbound("two"))
+    assert first == "echo-msgid" and second == "echo-msgid"
+    sends = log_times(log, "send")
+    assert sends[1] - sends[0] >= 0.05
+    await session.stop()
+
+
+async def test_pace_gate_fails_transiently_without_writing():
+    factory = Factory()
+    config = make_config(send_pace_seconds=0.5, send_timeout_seconds=0.05)
+    session = make_session(factory, config)
+    await session.start()
+    await session.send(outbound("first"))
+    with pytest.raises(AdapterSendError, match="pace slot was not available"):
+        await session.send(outbound("second"))
+    assert [item.text for item in factory.connections[0].send_calls] == ["first"]
+    await session.stop()
+
+
+async def test_send_through_replaced_connection_raises_transiently():
+    factory = Factory(send_error=RuntimeError("socket went away"))
+    session = make_session(factory)
+    await session.start()
+    with pytest.raises(AdapterSendError, match="transport write failed"):
+        await session.send(outbound("lost"))
+    await session.stop()
+
+
+# ---------------------------------------------------------------------------
+# stop: the numbered sequence and its order proofs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("timeout", [True, float("nan"), float("inf"), -1])
+async def test_invalid_stop_timeout_rejected_before_touching_ownership(
+    timeout,
+):
+    factory = Factory()
+    session = make_session(factory)
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        await session.stop(timeout=timeout)
+    assert session._phase is _SessionPhase.NEW, "budget validation precedes ownership"
+    assert factory.connections == []
+
+
+async def test_stop_closes_connection_exactly_once_when_runner_is_mid_reconnect():
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+    connection.closed.set()
+    await eventually(lambda: session.state == "degraded")
+    await session.stop(timeout=1.0)
+    assert connection.close_count == 1, "close is awaited exactly once"
+    assert len(factory.connections) == 1, "no replacement may appear after cancel"
+    assert session._phase is _SessionPhase.STOPPED
+    assert await session.health() == "unknown"
+
+
+async def test_stop_order_no_receive_callback_runs_after_close_is_awaited():
+    log: list = []
+    factory = Factory(log=log)
+    release = asyncio.Event()
+    received = []
+    receive_starts = []
+
+    async def receive(item):
+        receive_starts.append(asyncio.get_running_loop().time())
+        await release.wait()
+        received.append(item)
+
+    session = make_session(factory, make_config(inbound_queue_size=8), receive)
+    await session.start()
+    session._enqueue(line(text="in-flight"))
+    await eventually(lambda: len(receive_starts) == 1)
+    session._enqueue(line(text="queued"))
+    await session.stop(timeout=1.0)
+    # Order proof: the worker was cancelled BEFORE close was awaited.
+    close_starts = log_times(log, "close_start")
+    assert len(close_starts) == 1
+    assert close_starts[0] > receive_starts[-1], "receive ran before close, not after"
+    # The in-flight line never completed admission and the queued one was
+    # never half-admitted; both are counted, not faked.
+    assert received == []
+    assert session.dropped_inbound == 2
+    assert factory.connections[0].close_count == 1
+    assert session._phase is _SessionPhase.STOPPED
+    release.set()
+
+
+async def test_stop_with_stubborn_close_ends_abandoned_never_fake_stopped():
+    factory = Factory(stubborn_close=True)
+    session = make_session(factory)
+    await session.start()
+    # The deadline is an upper bound on waiting only: stop must NOT report
+    # success while the connection ignores cancellation, and it must not
+    # leak a CancelledError outward (RuntimeError is the honest signal).
+    with pytest.raises(RuntimeError, match="cancellation-resistant"):
+        await asyncio.wait_for(session.stop(timeout=0.05), 2.0)
+    assert session._phase is _SessionPhase.ABANDONED
+    assert await session.health() == "failed"
+    with pytest.raises(RuntimeError, match="not fully retired"):
+        await session.start()
+    with pytest.raises(AdapterSendError):
+        await session.send(outbound("refused"))
+    factory.connections[0].release_close.set()
+    await asyncio.wait([session._runner], timeout=2.0)
+    assert factory.connections[0].close_count == 1
+    await session.stop()
+    assert session._phase is _SessionPhase.STOPPED
+    assert await session.health() == "unknown"
+
+
+async def test_second_stop_after_clean_retirement_is_a_noop():
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    await session.stop(timeout=1.0)
+    assert factory.connections[0].close_count == 1
+    await session.stop(timeout=1.0)
+    assert factory.connections[0].close_count == 1, "close is never repeated"
+    assert session._phase is _SessionPhase.STOPPED
+
+
+async def test_restart_after_completed_stop_reaches_active_with_fresh_queue():
+    received = []
+
+    async def receive(item):
+        received.append(item)
+
+    factory = Factory()
+    session = make_session(factory, receive=receive)
+    await session.start()
+    session._enqueue(line(text="unconsumed"))
+    await session.stop(timeout=1.0)
+    assert session.dropped_inbound == 1
+    await session.start()
+    assert session._phase is _SessionPhase.ACTIVE
+    assert await session.health() == "healthy"
+    assert len(factory.connections) == 2
+    session._enqueue(line(text="fresh"))
+    await eventually(lambda: len(received) == 1)
+    assert received[0].text == "fresh"
+    assert session.dropped_inbound == 1, "counters belong to the previous lifetime"
+    await session.stop()
