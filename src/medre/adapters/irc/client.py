@@ -486,7 +486,12 @@ class _MedreClient(pydle.Client):
         keep pydle's processing: this check never short-circuits it.
         """
         assert self._medre is not None
-        for item in message.params[1:]:
+        # ISUPPORT items live in params[1:-1]; the final parameter is the
+        # trailing "are supported by this server" note, which pydle skips
+        # the same way (pydle.features.isupport.on_raw_005). Iterating the
+        # identical slice keeps this acceptance decision and pydle's
+        # ISUPPORT bookkeeping in exact parity.
+        for item in message.params[1:-1]:
             name, _, value = item.partition("=")
             if (
                 name.upper() == "CASEMAPPING"

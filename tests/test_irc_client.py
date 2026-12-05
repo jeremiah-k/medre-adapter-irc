@@ -1539,6 +1539,30 @@ async def test_isupport_without_casemapping_is_accepted(server, tls_paths):
     assert connection._client._isupport.get("NETWORK") == "FakeNet"
 
 
+async def test_isupport_items_are_iterated_exactly_as_pydle_does(
+    server, tls_paths
+):
+    """Parity with pydle.features.isupport.on_raw_005: items are [1:-1].
+
+    The final parameter of a 005 line is the trailing human note, never an
+    item. Case-mapping text inside that note must neither fail the
+    connection nor appear in pydle's ISUPPORT record; otherwise the
+    adapter's acceptance decision and pydle's bookkeeping diverge on the
+    same line.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection._client.on_raw(
+        _isupport(
+            connection,
+            ":fake 005 medrebot NETWORK=FakeNet"
+            " :CASEMAPPING=cp1252 appears only in the note"
+        )
+    )
+    assert not connection.failed
+    assert connection._client._isupport.get("NETWORK") == "FakeNet"
+    assert "CASEMAPPING" not in connection._client._isupport
+
+
 async def test_isupport_unsupported_casemapping_refused_with_supported_set(
     server, tls_paths
 ):
