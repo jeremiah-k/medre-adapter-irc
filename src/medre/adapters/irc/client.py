@@ -10,7 +10,9 @@ pydle defaults it off, the SASL deadline is adapter-owned because pydle's
 timer never fires, the 904 failure path is short-circuited because stock
 pydle ping-pongs aborts with the server, pydle's own reconnect is disabled
 because the session owns replacement, and the read loop plus per-message
-handlers are tracked so :meth:`close` leaves no task behind.
+handlers are tracked so :meth:`close` leaves no task behind, and close()
+absorbs every way a server can tear the connection down while it is
+closing — a socket that is gone in an ugly way IS a successful close.
 """
 
 from __future__ import annotations
@@ -399,10 +401,40 @@ class _MedreClient(pydle.Client):
         assert self._medre is not None
         self._medre._on_join_refusal(message.params)
 
+    async def on_raw_error(self, message):
+        """The server is closing the connection with an ERROR command.
+
+        pydle's own path logs "Encountered error on socket." at ERROR with
+        the exception attached; the adapter owns the server's reason
+        instead: one WARNING carrying the text, then the same disconnect
+        pydle would run. What happens next (bounded reconnect or stop) is
+        the session's record, never "giving up".
+        """
+        params = getattr(message, "params", None) or ()
+        reason = " ".join(str(part) for part in params) or "unknown reason"
+        logger.warning("IRC server is closing the connection: %s", reason)
+        await self.disconnect(expected=False)
+
+    async def on_raw_221(self, message):
+        """RPL_UMODEIS: ergo replies to pydle's own MODE query at
+        registration; without this handler pydle logs the numeric at
+        WARNING on every single registration."""
+
     async def on_disconnect(self, expected):
+        """Track the loss; suppress pydle's unexpected-disconnect story.
+
+        pydle's base logs "Unexpected disconnect. Giving up." at ERROR for
+        every unexpected loss — false here, because the session owns
+        replacement and logs its own bounded-reconnect record. No pydle
+        feature mixin overrides on_disconnect, and with reconnection
+        disabled the base's unexpected branch does nothing but log, so
+        skipping it for unexpected losses loses no behaviour. Expected
+        closes still run the base.
+        """
         assert self._medre is not None
         self._medre._on_socket_gone()
-        await super().on_disconnect(expected)
+        if expected:
+            await super().on_disconnect(expected)
 
 
 class IrcClient:
@@ -594,12 +626,19 @@ class IrcClient:
             if client.connected:
                 try:
                     await client.quit()
-                except (AttributeError, asyncio.TimeoutError):
-                    # The socket died under us; the disconnect path below
-                    # still runs.
-                    await client.disconnect(expected=True)
+                except (AttributeError, asyncio.TimeoutError, OSError) as exc:
+                    # The socket died under the QUIT (SSL teardown, RST,
+                    # dead pipe): a connection that is gone in an ugly way
+                    # IS a successful close. The disconnect below finishes
+                    # the local teardown; the class is logged, never the
+                    # payload.
+                    logger.debug(
+                        "IRC QUIT during close hit a dead socket: %s",
+                        type(exc).__name__,
+                    )
+                    await self._disconnect_quietly(client)
             elif client.connection is not None:
-                await client.disconnect(expected=True)
+                await self._disconnect_quietly(client)
             await self._cancel_background()
             await self._await_read_loop()
             await self._drain_raw_tasks()
@@ -861,7 +900,20 @@ class IrcClient:
 
     async def _await_read_loop(self) -> None:
         task = self._client._read_task
-        if task is None or task.done():
+        if task is None:
+            return
+        if task.done():
+            # Retrieve (and truthfully record) an exception the reader
+            # already ended with; leaving it unretrieved surfaces
+            # "Task exception was never retrieved" later with no operator
+            # context.
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug(
+                        "IRC read task had ended with %s before close",
+                        type(exc).__name__,
+                    )
             return
         try:
             await asyncio.wait_for(asyncio.shield(task), _READ_LOOP_GRACE_SECONDS)
@@ -871,6 +923,13 @@ class IrcClient:
                 await task
             except BaseException:
                 pass
+        except Exception as exc:
+            # A server can tear the TLS session down in an ugly way right
+            # after QUIT (ergo 2.7.0: APPLICATION_DATA_AFTER_CLOSE_NOTIFY
+            # raised inside the reader). The socket being gone is exactly
+            # what close() means; the session still reaches STOPPED. The
+            # class is logged, never the payload.
+            logger.debug("IRC read task ended during close with %s", type(exc).__name__)
 
     async def _drain_raw_tasks(self) -> None:
         current = asyncio.current_task()
@@ -900,6 +959,16 @@ class IrcClient:
             task.cancel()
         if targets:
             await asyncio.gather(*targets, return_exceptions=True)
+
+    async def _disconnect_quietly(self, client: _MedreClient) -> None:
+        """Disconnect without letting a dead socket fail the close."""
+        try:
+            await client.disconnect(expected=True)
+        except (AttributeError, asyncio.TimeoutError, OSError) as exc:
+            logger.debug(
+                "IRC disconnect during close hit a dead socket: %s",
+                type(exc).__name__,
+            )
 
     async def _teardown(self) -> None:
         """Disconnect without depending on the socket being healthy."""

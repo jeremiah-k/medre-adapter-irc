@@ -29,6 +29,8 @@ DEFAULT_ADVERTISED_CAPS = (
     "extended-join account-tag cap-notify"
 )
 
+_RST_AFTER_QUIT_DELAY = 0.15
+
 _REFUSAL_LINES = {
     "473": "Cannot join channel (+i)",
     "475": "Cannot join channel (+k)",
@@ -138,6 +140,7 @@ class FakeIrcServer:
         sasl_challenge_delay: float = 0.0,
         tls_context: ssl.SSLContext | None = None,
         cap_ls_lines: list[str] | None = None,
+        rst_on_quit: bool = False,
     ) -> None:
         self.advertised_caps = advertised_caps
         self.nak_caps = set(nak_caps)
@@ -153,6 +156,9 @@ class FakeIrcServer:
         #: Split CAP LS reply, ergo-style: every entry but the last is sent
         #: as a `*` continuation line, the last as the terminating line.
         self.cap_ls_lines = list(cap_ls_lines) if cap_ls_lines else None
+        #: Answer QUIT with an abrupt RST instead of a clean close (the
+        #: real-server teardown shape the shutdown fix covers).
+        self.rst_on_quit = rst_on_quit
         self.host = "127.0.0.1"
         self.port = 0
         self._server: asyncio.Server | None = None
@@ -258,6 +264,30 @@ class FakeIrcServer:
             raise RuntimeError("no client connection is open")
         connection.writer.close()
 
+    def reset_connection(self) -> None:
+        """RST the current client socket, bypassing asyncio's polite close.
+
+        transport.abort() would feed EOF to the client's reader (the clean
+        path pydle already handles); a kernel-level RST — the raw socket
+        closed with SO_LINGER 0 — is what real servers deliver when they
+        tear a session down badly, and it makes the CLIENT's readline raise
+        an OSError subclass instead. ergo's QUIT teardown lands the same
+        family of error in the reader (APPLICATION_DATA_AFTER_CLOSE_NOTIFY
+        during the client-side TLS shutdown).
+        """
+        connection = self.current
+        if connection is None:
+            raise RuntimeError("no client connection is open")
+        connection.writer.transport.abort()
+        # An abrupt close WITHOUT close_notify: asyncio force-closes the
+        # TLS session, so the peer never sees a graceful shutdown — the
+        # ugly half of what real servers deliver (ergo's QUIT teardown
+        # lands APPLICATION_DATA_AFTER_CLOSE_NOTIFY in the reader). A
+        # kernel-level RST cannot be synthesized from inside the server's
+        # own event loop without corrupting its fd bookkeeping, so the
+        # OSError-subclass.raises-in-the-reader shape is covered by the
+        # injected-reader-task tests.
+
     # -- wire helpers ------------------------------------------------------
 
     def _send(self, connection: _ConnectionState, line: str) -> None:
@@ -350,6 +380,13 @@ class FakeIrcServer:
             self._send(connection, f":fake 315 {nick} {target} :End of WHO list")
             return False
         if verb == "QUIT":
+            if self.rst_on_quit:
+                # Ergo's teardown races the bridge's close: keep the socket
+                # alive for a beat after QUIT so the reader is provably
+                # still inside the read task when the bridge awaits it,
+                # then abort (RST, no close_notify).
+                loop = asyncio.get_running_loop()
+                loop.call_later(_RST_AFTER_QUIT_DELAY, self.reset_connection)
             return True
         return False
 

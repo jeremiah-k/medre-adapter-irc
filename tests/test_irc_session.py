@@ -7,6 +7,7 @@ asserted from the double's ``(event, loop_time)`` log, never from sleeps.
 
 import asyncio
 import logging
+import re
 
 import pytest
 from irc_session_helpers import Factory, eventually, make_config
@@ -469,3 +470,196 @@ async def test_lines_arriving_after_stopping_are_counted_not_silent():
     before = session.dropped_inbound
     session._enqueue(InboundLine(channel="#medre", nick="eve", text="during stopping"))
     assert session.dropped_inbound == before + 1
+
+
+async def test_cleanup_failure_logs_one_warning_and_stays_abandoned(
+    monkeypatch, caplog
+):
+    """A close() that genuinely fails stays ABANDONED and is logged.
+
+    The committed form of the shutdown instrumentation (round of
+    2026-12-05): stop() used to retrieve the cleanup task's exception and
+    discard it silently, so an operator could never read WHY a stop
+    failed. One WARNING carries the cause; the honest ABANDONED outcome
+    is unchanged.
+    """
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+
+    async def failing_close() -> None:
+        raise ConnectionResetError("the socket is already gone")
+
+    connection.close = failing_close  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        # The honest raise is preserved: a stop whose cleanup genuinely
+        # failed never claims success.
+        with pytest.raises(RuntimeError, match="failed native connection cleanup"):
+            await session.stop(timeout=1.0)
+    assert session._phase is _SessionPhase.ABANDONED
+    assert await session.health() == "failed"
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "cleanup" in record.getMessage().lower()
+    ]
+    assert len(warnings) == 1
+    assert "ConnectionResetError" in "".join(
+        record.getMessage() for record in warnings
+    ) or any("ConnectionResetError" in str(record.exc_info) for record in warnings)
+
+
+# ---------------------------------------------------------------------------
+# One failure, one WARNING: the operator can read why a stop failed
+# ---------------------------------------------------------------------------
+
+
+async def test_close_failure_during_active_replacement_logs_one_warning(caplog):
+    """Loss while ACTIVE + failing cleanup: exactly one WARNING, ABANDONED."""
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+
+    async def failing_close() -> None:
+        raise ConnectionResetError("the socket is already gone")
+
+    connection.close = failing_close  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        connection.closed.set()
+        await eventually(lambda: session._phase is _SessionPhase.ABANDONED)
+    assert await session.health() == "failed"
+    cleanup_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "cleanup failed" in record.getMessage()
+    ]
+    assert len(cleanup_warnings) == 1, caplog.records
+    assert "ConnectionResetError" in str(cleanup_warnings[0].exc_info)
+
+
+async def test_close_failure_on_stop_while_active_logs_one_warning(caplog):
+    """stop() while ACTIVE + failing cleanup: one WARNING, honest raise."""
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+
+    async def failing_close() -> None:
+        raise ConnectionResetError("the socket is already gone")
+
+    connection.close = failing_close  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="failed native connection cleanup"):
+            await session.stop(timeout=1.0)
+    assert session._phase is _SessionPhase.ABANDONED
+    cleanup_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and (
+            "cleanup failed" in record.getMessage()
+            or "shutdown task" in record.getMessage()
+        )
+    ]
+    assert len(cleanup_warnings) == 1, caplog.records
+    assert "ConnectionResetError" in str(cleanup_warnings[0].exc_info)
+
+
+async def test_close_failure_on_stop_retry_logs_one_warning(caplog):
+    """A stop-retry cleanup that fails is logged once, with its cause.
+
+    The runner is cancelled INSIDE close(); stop() retries the cleanup as
+    its own task, that cleanup fails the way a dead socket would, and the
+    sweep — the only place that failure surfaces — must log exactly one
+    WARNING carrying the cause in operator wording with no internal
+    labels. (The first stop's failure is logged by the runner's own
+    cleanup branch; the two never double-log one cause.)
+    """
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+    attempts = 0
+
+    async def stubborn_close() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # The stop cancellation lands inside the first close; a dead
+            # socket converts it into a real failure.
+            await asyncio.sleep(30)
+        raise ConnectionResetError("cleanup cannot finish")
+
+    connection.close = stubborn_close  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        # The first stop's budget expires with the close retry still
+        # pending: abandoned, honestly.
+        with pytest.raises(RuntimeError, match="cancellation-resistant"):
+            await session.stop(timeout=0.2)
+        assert session._phase is _SessionPhase.ABANDONED
+        # A follow-up stop retries the retained cleanup; it fails again,
+        # and the sweep is the only place that failure becomes readable.
+        with pytest.raises(RuntimeError, match="failed native connection cleanup"):
+            await session.stop(timeout=1.0)
+    assert session._phase is _SessionPhase.ABANDONED
+    shutdown_task_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "shutdown task" in record.getMessage()
+    ]
+    assert len(shutdown_task_warnings) == 1, caplog.records
+    assert "irc-cleanup" in shutdown_task_warnings[0].getMessage()
+    assert "ConnectionResetError" in str(shutdown_task_warnings[0].exc_info)
+
+
+async def test_healthy_connection_loss_logs_one_warning_with_the_delay():
+    """A lost healthy connection warns exactly once, naming the delay.
+
+    wait_closed() returning normally used to fall through to the backoff
+    without any record above DEBUG: an operator watching WARNING and above
+    saw the loss only through pydle's false ERROR narrative. The session
+    owns the story: exactly one WARNING with the computed reconnect delay,
+    and a successful reconnect adds no further WARNING. A direct collector
+    on the session logger keeps the proof independent of root-handler
+    timing.
+    """
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    connection = factory.connections[0]
+    session_logger = logging.getLogger("medre.adapters.irc.session")
+    records: list[logging.LogRecord] = []
+
+    class Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    collector = Collector(level=logging.DEBUG)
+    session_logger.addHandler(collector)
+    previous_level = session_logger.level
+    session_logger.setLevel(logging.INFO)
+    try:
+        connection.closed.set()
+        # `reconnects` advances right past the warning site, so this
+        # conjunction is only true once the loss record exists; waiting on
+        # the state alone would race the still-healthy pre-loss value.
+        await eventually(lambda: session.reconnects >= 1 and session.state == "healthy")
+        assert await session.health() == "healthy"
+    finally:
+        session_logger.removeHandler(collector)
+        session_logger.setLevel(previous_level)
+        # Retire the session before asserting: a live reconnect loop must
+        # never outlive the test's event loop.
+        await session.stop(timeout=2.0)
+
+    lost = [
+        record
+        for record in records
+        if record.levelno == logging.WARNING
+        and "IRC connection lost; reconnecting in" in record.getMessage()
+    ]
+    assert len(lost) == 1, [r.getMessage() for r in records]
+    assert re.search(r"reconnecting in [0-9.]+ s", lost[0].getMessage())

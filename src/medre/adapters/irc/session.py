@@ -317,8 +317,14 @@ class IrcSession:
                 if connection is not None:
                     try:
                         await self._close_connection(connection)
-                    except Exception:
+                    except Exception as exc:
                         # Failed cleanup cannot authorize a replacement connection.
+                        # An operator must be able to read WHY a stop failed.
+                        _logger.warning(
+                            "IRC native connection cleanup failed: %s",
+                            exc,
+                            exc_info=exc,
+                        )
                         if self._phase not in (
                             _SessionPhase.STOPPING,
                             _SessionPhase.ABANDONED,
@@ -341,6 +347,13 @@ class IrcSession:
             )
             self._backoff_attempt += 1
             self._set_state("degraded")
+            if lost:
+                # A registered-and-joined connection came back from
+                # wait_closed(): the loss itself deserves one record above
+                # DEBUG naming what happens next. open()-failure paths
+                # keep their own wordings above; a stop-time loss returns
+                # earlier and leaves the record to the stop.
+                _logger.warning("IRC connection lost; reconnecting in %.1f s", delay)
             await asyncio.sleep(delay)
 
     async def _close_connection(self, connection: _SessionConnection) -> None:
@@ -467,9 +480,29 @@ class IrcSession:
                 # Do not suppress external stop() cancellation or claim the
                 # tasks were retired when asyncio.wait itself was interrupted.
                 pending.update(task for task in tasks if not task.done())
+                failure_recorded = False
                 for task in tasks:
                     if task.done() and not task.cancelled():
-                        task.exception()
+                        exc = task.exception()
+                        # The reconnect runner's cleanup failure is logged
+                        # where it happens (in _run_connections); a failed
+                        # close retry or ingress worker is recorded HERE,
+                        # because this sweep is the only place its cause
+                        # becomes visible to an operator. One record per
+                        # stop: repeated cleanup attempts carry the same
+                        # cause.
+                        if (
+                            exc is not None
+                            and not failure_recorded
+                            and task.get_name() != "irc-reconnect"
+                        ):
+                            _logger.warning(
+                                "IRC shutdown task %s failed: %s",
+                                task.get_name(),
+                                exc,
+                                exc_info=exc,
+                            )
+                            failure_recorded = True
                 while not self._queue.empty():
                     self._queue.get_nowait()
                     self._queue.task_done()

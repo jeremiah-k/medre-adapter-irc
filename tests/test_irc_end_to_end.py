@@ -1060,3 +1060,117 @@ async def test_slow_admission_queues_lines_and_never_stalls_the_wire(
         assert false_failures == []
     finally:
         await built.adapter.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Session stop tolerates ugly server teardowns (real-ergo shutdown fix)
+# ---------------------------------------------------------------------------
+
+
+async def test_normal_stop_with_reset_quit_reaches_stopped(server, tls_paths):
+    """stop() after a QUIT answered with an abrupt RST reaches STOPPED.
+
+    Real ergo (campaign fix-T6VhP6): the teardown after the bridge's QUIT
+    killed the read task with ssl.SSLError APPLICATION_DATA_AFTER_CLOSE_
+    NOTIFY; close() re-raised it, the session kept the connection and
+    stop() failed on all three runtime sessions. The socket being gone in
+    an ugly way is a successful close: the session reaches STOPPED.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+        rst_on_quit=True,
+    )
+    try:
+        built = build_stack(instance, tls_paths)
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await built.adapter.stop(5.0)  # raises nothing on the fixed tree
+            assert loop.time() - started < 5.0
+            assert await health_becomes(built, "unknown") == "unknown"
+            assert built.adapter._session is None
+            await instance.stop()
+            await assert_stack_settled()
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+async def test_stop_during_backoff_after_loss_reaches_stopped(server, tls_paths):
+    """Loss mid-session, then stop() during the reconnect backoff: STOPPED.
+
+    While ACTIVE the loss still degrades and schedules its reconnect
+    exactly as before; only the close path absorbs teardown errors. (The
+    loopback delivers this loss as a clean EOF — pydle processes it
+    itself — so this scenario pins the reconnect-and-stop contract; the
+    ugly-teardown variants live at the client level where they fail on
+    the pre-fix tree.)
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, tls_paths)
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            await instance.drop_connection()
+            assert await health_becomes(built, "degraded") == "degraded"
+            # The runner is now asleep in its bounded backoff.
+            await wait_until(lambda: built.reconnects() == 1, timeout=4.0)
+            await built.adapter.stop(5.0)
+            assert await health_becomes(built, "unknown") == "unknown"
+            assert built.adapter._session is None
+            connections_before = len(instance.connections)
+            await asyncio.sleep(0.3)
+            assert len(instance.connections) == connections_before
+            await instance.stop()
+            await assert_stack_settled()
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+async def test_server_error_line_reports_degraded_and_recovers(stack, server, caplog):
+    """The oper-KILL shape at session level: degraded, never failed.
+
+    The server sends its ERROR reason and closes; the session reports the
+    loss as degraded (not failed), the operator log carries exactly one
+    WARNING with the server's reason, no false pydle narrative appears at
+    ERROR, and the session reconnects to healthy.
+    """
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    with caplog.at_level(logging.DEBUG):
+        await server.send_line("ERROR :Killed (qualification test)")
+        await server.drop_connection()
+        assert await health_becomes(stack, "degraded") == "degraded"
+        assert await health_becomes(stack, "healthy") == "healthy"
+    false_stories = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and (
+            "Giving up" in record.getMessage()
+            or "Attempting to reconnect" in record.getMessage()
+            or "Encountered error on socket" in record.getMessage()
+        )
+    ]
+    assert false_stories == []
+    reasons = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "Killed (qualification test)" in record.getMessage()
+    ]
+    assert len(reasons) == 1, reasons

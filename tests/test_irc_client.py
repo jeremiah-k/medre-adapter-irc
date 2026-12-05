@@ -1181,3 +1181,193 @@ async def test_close_during_tls_handshake_is_bounded_and_clean(tls_paths):
     finally:
         server.close()
         await server.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# close() tolerates every ugly server teardown (real-ergo shutdown fix)
+# ---------------------------------------------------------------------------
+
+
+async def test_quit_answered_with_reset_still_closes_cleanly(tls_paths, caplog):
+    """ergo answers QUIT with a TLS teardown that kills the reader.
+
+    Real evidence (fix-T6VhP6 campaign): after the bridge's QUIT, the read
+    task died with ssl.SSLError APPLICATION_DATA_AFTER_CLOSE_NOTIFY and
+    close() re-raised it, so the session reported ABANDONED and stop()
+    failed. A socket that is gone in an ugly way IS a successful close.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username="bridge",
+        sasl_password="secret",
+        rst_on_quit=True,
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        with caplog.at_level(logging.DEBUG):
+            await asyncio.wait_for(connection.close(), 5.0)
+        await asyncio.wait_for(connection.wait_closed(), 2.0)
+        assert connection._client._read_task.done()
+        false_stories = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.ERROR and "Giving up" in record.getMessage()
+        ]
+        assert false_stories == []
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
+async def test_read_task_dead_with_exception_closes_cleanly(server, tls_paths, caplog):
+    """A reader that already died with an exception before close() is absorbed.
+
+    The pre-fix code returned early when the read task was already done and
+    never retrieved its exception, leaving "Task exception was never
+    retrieved" to surface later with no operator context. close() retrieves
+    it and records the exception class.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+
+    async def already_dead():
+        raise ConnectionResetError("reader died before close")
+
+    task = asyncio.ensure_future(already_dead())
+    await wait_until(lambda: task.done(), timeout=4)
+    original = connection._client._read_task
+    connection._client._read_task = task
+    try:
+        with caplog.at_level(logging.DEBUG):
+            await asyncio.wait_for(connection.close(), 5.0)
+        absorbed = [
+            record.getMessage()
+            for record in caplog.records
+            if "read task" in record.getMessage()
+        ]
+        assert any("ConnectionResetError" in message for message in absorbed)
+        assert not any(
+            "exception was never retrieved" in message for message in absorbed
+        )
+    finally:
+        connection._client._read_task = original
+    await asyncio.wait_for(connection.wait_closed(), 2.0)
+    await assert_no_leftover_tasks(server)
+
+
+async def test_quit_write_on_reset_socket_still_completes(tls_paths):
+    """A QUIT write that fails with an OSError subclass is still a close."""
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        # Reset and enter close() in the same event-loop tick: pydle has
+        # not processed the loss yet, so the QUIT write hits the dead
+        # socket the way it did on ergo.
+        instance.reset_connection()
+        await asyncio.wait_for(connection.close(), 5.0)
+        await asyncio.wait_for(connection.wait_closed(), 2.0)
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
+async def test_unexpected_drop_has_no_false_giveup_records(tls_paths, caplog):
+    """pydle's disconnect narratives are false under session-owned reconnect.
+
+    "Unexpected disconnect. Giving up." and "Encountered error on socket."
+    claim the adapter gave up or would try pydle's own reconnect; the
+    session owns replacement and logs its own bounded-reconnect WARNING.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        with caplog.at_level(logging.DEBUG):
+            instance.reset_connection()
+            await wait_until(lambda: connection._client._read_task.done(), timeout=4)
+            await asyncio.wait_for(connection.close(), 5.0)
+    finally:
+        await connection.close()
+        await instance.stop()
+    false_stories = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and (
+            "Giving up" in record.getMessage()
+            or "Attempting to reconnect" in record.getMessage()
+            or "Encountered error on socket" in record.getMessage()
+        )
+    ]
+    assert false_stories == []
+
+
+async def test_rpl_umodeis_does_not_log_unknown_command(server, tls_paths, caplog):
+    """ergo answers pydle's own MODE query with 221 on every registration.
+
+    pydle has no handler for the numeric and logs it at WARNING on every
+    single registration; the adapter carries a no-op handler so the
+    operator log stays quiet without hiding anything (the mode reply is
+    pydle's own query answer, not network state the bridge needs).
+    """
+    connection, _ = make_connection(server, tls_paths)
+    with caplog.at_level(logging.INFO):
+        await connection.open()
+        await server.send_line(":fake 221 medrebot +Zi")
+        await asyncio.sleep(0.2)
+    unknown = [
+        record.getMessage()
+        for record in caplog.records
+        if "Unknown command" in record.getMessage()
+    ]
+    assert unknown == []
+    await connection.close()
+
+
+async def test_close_absorbs_an_exception_from_the_live_read_task(
+    server, tls_paths, caplog
+):
+    """The ergo shape: the reader dies exactly while close() awaits it.
+
+    Real traceback (campaign fix-T6VhP6): close() → _await_read_loop →
+    wait_for(shield(read task)) re-raised the ssl.SSLError the read task
+    died with, and the session could never reach STOPPED. The same await
+    is exercised here with a genuinely live task that ends in an OSError
+    subclass mid-close.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+
+    async def doomed_reader():
+        await asyncio.sleep(0.05)
+        raise ConnectionResetError("RST after QUIT")
+
+    task = asyncio.ensure_future(doomed_reader())
+    original = connection._client._read_task
+    connection._client._read_task = task
+    try:
+        with caplog.at_level(logging.DEBUG):
+            await asyncio.wait_for(connection.close(), 5.0)
+    finally:
+        connection._client._read_task = original
+    absorbed = [
+        record.getMessage()
+        for record in caplog.records
+        if "read task" in record.getMessage()
+    ]
+    assert any("ConnectionResetError" in message for message in absorbed)
+    assert "RST after QUIT" not in "".join(absorbed)  # class only, no payload
+    await asyncio.wait_for(connection.wait_closed(), 2.0)
