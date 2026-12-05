@@ -200,6 +200,10 @@ class IrcSession:
 
     def _enqueue(self, line: InboundLine) -> None:
         if not self._accepting:
+            # A line arriving during the stopping window (the client's
+            # handlers can outlive cancellation) is still a lost line: it
+            # is counted, never discarded silently (R1 H7 nuance).
+            self.dropped_inbound += 1
             return
         if line.own or line.action:
             # The bridge never relays its own lines and the first release

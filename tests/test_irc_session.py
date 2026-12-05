@@ -427,3 +427,20 @@ async def test_restart_after_completed_stop_reaches_active_with_fresh_queue():
     assert received[0].text == "fresh"
     assert session.dropped_inbound == 1, "counters belong to the previous lifetime"
     await session.stop()
+
+
+async def test_lines_arriving_after_stopping_are_counted_not_silent():
+    """An enqueue during the stopping window counts as dropped (R1 H7).
+
+    The client's inbound handlers can outlive the stop cancellation (pydle
+    does not cancel on_raw tasks at disconnect), so ``_enqueue`` can fire
+    after the phase left STARTING/ACTIVE. The line is lost either way —
+    the session must say so in its counter instead of returning silently.
+    """
+    factory = Factory()
+    session = make_session(factory)
+    await session.start()
+    await session.stop(timeout=1.0)
+    before = session.dropped_inbound
+    session._enqueue(InboundLine(channel="#medre", nick="eve", text="during stopping"))
+    assert session.dropped_inbound == before + 1
