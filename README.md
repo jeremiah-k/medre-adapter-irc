@@ -1,44 +1,64 @@
-# medre-adapter-irc
+# MEDRE IRC adapter
 
-The IRC adapter for MEDRE. This repository is a deliberate seed: it
-carries the shared family tooling and no adapter code yet.
+Bridge plain-text messages between selected IRC channels and other MEDRE
+adapters. The adapter connects over TLS with SASL and joins exactly the
+channels named in its allowed list.
 
-## Plan
+See the [setup guide](docs/setup.md) for network account setup, SASL
+configuration, and a [bidirectional Matrix route](examples/matrix-irc.yaml).
 
-The adapter is a first-party presentation adapter: one bidirectional
-plain-text route first, qualified through released MEDRE.
+## Capabilities
 
-- One IRC network per adapter instance. Receive and send plain text in
-  the channels named in the adapter's allowed list, channel traffic
-  only, with the family's relay attribution in both directions.
-- TLS on every connection. Authentication by SASL PLAIN (username and
-  password) or SASL EXTERNAL (client certificate); NickServ
-  identification stays out of the first release.
-- Negotiate the `sasl`, `message-tags`, `echo-message`, `server-time`,
-  `multi-prefix`, `extended-join` and `cap-notify` capabilities; never
-  relay the bridge's own lines back; prefer the server timestamp over
-  local receive time.
-- Respect the IRC line budget when sending, pace outbound traffic, and
-  reconnect with bounded backoff; an authentication failure stops the
-  adapter with an operator-facing reason instead of retrying.
-- The SDK contract target is pydle 1.2.0 (BSD-3-Clause), a dependency-
-  free Python IRC client library; wheel installation, resolved Python
-  support and the required IRC client methods qualify before any
-  adapter code.
+Bidirectional plain text in explicitly listed channels, one wire line per
+delivery: an outbound body is truncated, with its relay attribution prefix,
+to the adapter's byte budget inside the IRC line limit — the adapter never
+splits a delivery across lines. TLS on every connection. Authentication by
+SASL PLAIN (username and password) or SASL EXTERNAL (client certificate).
+The bridge asks for and uses the `sasl`, `message-tags`, `echo-message`,
+`server-time`, `account-tag`, `multi-prefix`, `extended-join` and
+`cap-notify` capabilities (all optional except `sasl`: a server that offers
+fewer of them still works, with fewer decoded message facts). pydle's stock
+feature mixins additionally request `account-notify`, `away-notify`,
+`chghost`, `invite-notify` and `userhost-in-names` whenever the server
+advertises them; relaying does not depend on those five. ergo 2.7.0 ACKed
+all thirteen. The bridge never relays its own lines back, and prefers the
+server timestamp. A server-time tag that
+is missing, unparsable or naive falls back to the session clock. Only
+a present but unusable tag increments `invalid_time_tag` in diagnostics.
+TLS verification always uses the system trust store, and an authentication
+or certificate failure stops the adapter with an operator-facing reason
+instead of retrying.
 
-Attachments, files, edits, reactions, CTCP, and history catch-up stay
-deferred until the channel path is proven.
-[pydle](https://codeberg.org/shiz/pydle),
-[pydle on PyPI](https://pypi.org/project/pydle/),
-[RFC 2812](https://datatracker.ietf.org/doc/html/rfc2812).
+Private messages, attachments, files, edits, reactions, CTCP (including
+`ACTION`), and history catch-up stay outside this release.
+
+Default attribution can be omitted when needed to leave room for the body.
+A delivery whose custom prefix leaves no room for body text is refused. Custom templates support numeric truncation of `sender`,
+`sender_short`, and `origin_label` in Unicode code points.
+
+Networks must advertise RFC1459 or ASCII case mapping; anything else is
+refused at registration. Channel identity always folds with RFC1459 rules
+(the conservative choice: it merges at least as much as ASCII does), and a
+network that advertises no case mapping defaults to RFC1459 folding.
+Channel names occupy at most 50 UTF-8 bytes. A refused initial join leaves
+partial membership degraded; if no channel joined, startup fails. Outbound is
+gated per destination: a refused or kicked join of one configured channel is
+retried at a bounded rate and delivery to the channels that are still joined
+continues, while a delivery aimed at the unjoined channel is refused as a
+transient error until the join succeeds. Only joined channels can supply
+ingress. Pre-start server-timestamped history is durably suppressed rather
+than routed. Near the wire ceiling on a long channel the per-write
+correlation tag cannot fit, so such deliveries confirm as local transport
+even when the relay succeeds.
+
+Remote-service confirmation requires the server to return the unique
+client-only correlation tag and a `msgid`; otherwise confirmation is local
+transport only. Servers without `message-tags`, and lines whose correlation
+tag would exceed the conservative wire budget, receive untagged PRIVMSGs.
+A local write is not recipient acknowledgement.
 
 ## Development
 
-The shared Trunk quality gate is the only tooling active in this seed:
-
-```bash
-.trunk/trunk check --fix --all
-.trunk/trunk check --all --no-fix --ci
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and the phase gate.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for package tests and release
+validation. Configuration, entry-point discovery, and the fake adapter
+import without the SDK; only the client module imports pydle.

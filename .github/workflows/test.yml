@@ -8,8 +8,6 @@ on:
 permissions:
   contents: read
 
-# Adapter tests against MEDRE core arrive with the adapter package itself.
-# Until the phase gate clears, CI runs the shared Trunk quality gate only.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -27,3 +25,53 @@ jobs:
         run: |
           .trunk/trunk check --all --no-fix --ci
           git show --format= --check HEAD
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install the wheel without the SDK
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install "medre==0.3.2" "pytest==9.2.0" "pytest-asyncio==1.5.0" "pytest-timeout==2.4.0"
+          python -m pip install --no-deps dist/*.whl
+      - name: Check SDK-free discovery and configuration
+        run: python -m pytest -m "not sdk"
+      - name: Test the pinned SDK boundary
+        run: |
+          python -m pip install "pydle[sasl]==1.2.0" dist/*.whl
+          python -m pip check
+          openssl version
+          python -c 'import pydle, puresasl'
+          python -m pytest -m sdk
+      - name: Qualify released-core routes and example configuration
+        if: matrix.python == '3.13'
+        run: |
+          python -m pip install "medre==0.3.2" "medre-adapter-matrix==0.3.0"
+          python -m pip check
+          IRC_ROUTE_LANE_REQUIRED=1 python -m pytest tests/test_irc_runtime_route.py
+          export MEDRE_HOME="$RUNNER_TEMP/irc-example"
+          # The example carries no Matrix token: released core 0.3.2 fills an
+          # empty access_token from the sidecar
+          # $XDG_CONFIG_HOME/medre/credentials/matrix.json during validation
+          # (before environment overrides apply). Point XDG_CONFIG_HOME at a
+          # throwaway store with a runtime-generated token so the check can
+          # never read a developer's or runner's real credential store.
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/irc-example-config"
+          mkdir -p "$XDG_CONFIG_HOME/medre/credentials"
+          python -c 'import json, secrets, sys; json.dump({"access_token": "syt_" + secrets.token_hex(32)}, open(sys.argv[1], "w"))' "$XDG_CONFIG_HOME/medre/credentials/matrix.json"
+          medre config check --config examples/matrix-irc.yaml
+          medre routes plan --config examples/matrix-irc.yaml | tee route-plan.txt
+          grep -F 'source_channel=!room:example.org, dest_channel=#medre' route-plan.txt
+          grep -F 'source_channel=#medre, dest_channel=!room:example.org' route-plan.txt

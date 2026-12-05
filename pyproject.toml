@@ -1,0 +1,45 @@
+[project]
+name = "medre-adapter-irc"
+version = "0.3.0"
+description = "IRC presentation adapter for MEDRE"
+readme = "README.md"
+requires-python = ">=3.11,<3.16"
+license = "MIT"
+dependencies = ["medre>=0.3.2", "pydle[sasl]==1.2.0"]
+
+[project.urls]
+Repository = "https://github.com/jeremiah-k/medre-adapter-irc"
+Documentation = "https://github.com/jeremiah-k/medre-adapter-irc/blob/main/docs/setup.md"
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0", "pytest-asyncio==1.5.0", "pytest-timeout==2.4.0"]
+
+[project.entry-points."medre.adapters"]
+irc = "medre.adapters.irc.plugin:adapter_spec"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+timeout = 30
+addopts = "-p no:pydle"
+markers = ["sdk: exercises the pinned pydle client against a local fake server"]
+filterwarnings = ["error"]
+
+[tool.black]
+target-version = ["py311"]
+
+[tool.isort]
+profile = "black"
+
+[tool.ruff.lint]
+select = ["F", "E4", "E7", "E9", "B", "ASYNC", "RUF100"]
+ignore = ["ASYNC109"]
