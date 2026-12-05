@@ -7,6 +7,7 @@ inside :func:`_load`, mirroring telegram's sdk-marker discipline.
 """
 
 import asyncio
+import base64
 import logging
 import pathlib
 
@@ -660,6 +661,47 @@ async def test_inbound_escapes_decode_once_and_stay_text(server, tls_paths):
     await server.send_line(r":someone!user@host PRIVMSG #medre :literal \n stays")
     lines = await recorder.wait(1)
     assert lines[0].text == r"literal \n stays"
+    await connection.close()
+
+
+async def test_sync_receive_callback_is_supported(server, tls_paths, caplog):
+    """The session's ingress hook is synchronous; awaiting it is a bug.
+
+    The production session passes its sync ``_enqueue`` (a non-blocking
+    queue put) as the receive callback. Awaiting a sync callable raises
+    ``TypeError: object NoneType can't be used in 'await' expression`` and
+    every inbound line used to be logged as "Failed to process inbound IRC
+    line" — the enqueue side effect still happened, so the bug hid behind
+    an error log. The client must accept sync callbacks silently.
+    """
+    module = _load()
+    config = make_config(server)
+    sent: list[object] = []
+
+    def sync_receive(line) -> None:
+        sent.append(line)
+
+    connection = module.IrcClient(
+        config,
+        sync_receive,
+        tls_context_factory=client_tls_context_factory(tls_paths[0]),
+    )
+    with caplog.at_level(logging.DEBUG):
+        await connection.open()
+        await server.send_privmsg("#medre", "river", "sync callback")
+        await wait_until(lambda: len(sent) == 1)
+        assert sent[0].text == "sync callback"
+        assert sent[0].own is False
+        await connection.send(_outbound("#medre", "own echo is fine too"))
+        await wait_until(lambda: len(sent) == 2)
+        assert sent[1].own is True
+    failures = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and "Failed to process inbound IRC line" in record.getMessage()
+    ]
+    assert failures == []
     await connection.close()
 
 

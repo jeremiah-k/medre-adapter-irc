@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 import socket
 import ssl
@@ -364,11 +365,12 @@ class IrcClient:
     def __init__(
         self,
         config: IrcConfig,
-        receive: Callable[[InboundLine], Awaitable[None]],
+        receive: Callable[[InboundLine], Awaitable[None] | None],
         *,
         tls_context_factory: Callable[[], ssl.SSLContext] | None = None,
         read_timeout_seconds: float | None = None,
     ) -> None:
+        """Bind one lifetime; ``receive`` may be sync or async."""
         self._config = config
         self._receive = receive
         self._tls_context_factory = tls_context_factory
@@ -596,7 +598,11 @@ class IrcClient:
             self._resolve_pending_echo(key, text, msgid)
         if self._closed:
             return
-        await self._receive(
+        # The session's ingress hook is deliberately synchronous (a
+        # non-blocking queue put on the reader's task); support both sync
+        # and async callbacks so a sync enqueue never surfaces as a failed
+        # inbound line.
+        outcome = self._receive(
             InboundLine(
                 channel=target,
                 nick=nick or "",
@@ -610,6 +616,8 @@ class IrcClient:
                 action=action,
             )
         )
+        if inspect.isawaitable(outcome):
+            await outcome
 
     # -- open-path callbacks (invoked from pydle handlers) ------------------
 
