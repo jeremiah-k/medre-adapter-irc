@@ -230,7 +230,11 @@ class FakeIrcServer:
         prefix = ""
         if "message-tags" in connection.acked_caps:
             self.msgid_counter += 1
-            fields = [f"msgid=msg-{self.msgid_counter}", f"account={account}"]
+            fields = [f"msgid=msg-{self.msgid_counter}"]
+            # Real ircds gate the account tag on the account-tag capability,
+            # not on message-tags (lab-proven against ergo).
+            if "account-tag" in connection.acked_caps:
+                fields.append(f"account={account}")
             if "server-time" in connection.acked_caps:
                 now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                 fields.insert(0, f"time={now}")
@@ -495,7 +499,9 @@ class FakeIrcServer:
         prefix = ""
         if "message-tags" in connection.acked_caps:
             self.msgid_counter += 1
-            fields = [f"msgid=msg-{self.msgid_counter}", "account=bridge"]
+            fields = [f"msgid=msg-{self.msgid_counter}"]
+            if "account-tag" in connection.acked_caps:
+                fields.append("account=bridge")
             if "server-time" in connection.acked_caps:
                 now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                 fields.insert(0, f"time={now}")
