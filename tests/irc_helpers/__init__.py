@@ -13,6 +13,7 @@ from .server import (
 )
 
 __all__ = [
+    "client_privmsg_lines",
     "DEFAULT_ADVERTISED_CAPS",
     "FakeIrcServer",
     "build_server_tls_context",
@@ -78,3 +79,13 @@ async def wait_until(
         if time.monotonic() >= deadline:
             raise TimeoutError("condition was not met in time")
         await asyncio.sleep(interval)
+
+
+def client_privmsg_lines(server) -> list[str]:
+    """Wire lines the CLIENT sent as PRIVMSG (server echoes carry a prefix)."""
+    found = []
+    for line in server.received:
+        rest = line.partition(" ")[2] if line.startswith("@") else line
+        if rest.startswith("PRIVMSG"):
+            found.append(line)
+    return found
