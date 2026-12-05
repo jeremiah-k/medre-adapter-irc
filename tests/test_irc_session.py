@@ -301,6 +301,26 @@ async def test_pace_gate_fails_transiently_without_writing():
     await session.stop()
 
 
+async def test_stop_during_startup_is_a_typed_error_not_cancellation():
+    """A stop racing startup surfaces a typed error, never CancelledError.
+
+    stop() cancels the readiness future from its own cleanup; the caller
+    of start() cancelled nothing, so start() must report the retired
+    startup as a transient AdapterSendError instead of a bare
+    CancelledError that a structured supervisor would misread as
+    cancellation of the caller's own scope (M-2, probe p48 part A).
+    """
+    factory = Factory(open_delay=30.0)
+    session = make_session(factory)
+    task = asyncio.create_task(session.start())
+    await eventually(lambda: session._phase is _SessionPhase.STARTING)
+    await session.stop(timeout=0.5)
+    with pytest.raises(AdapterSendError, match="stopped before readiness"):
+        await task
+    assert factory.connections[0].close_count == 1
+    await session.stop()
+
+
 async def test_replacement_during_a_paced_send_refuses_transiently():
     """The pace slot never hides a dead connection: re-check at wake.
 

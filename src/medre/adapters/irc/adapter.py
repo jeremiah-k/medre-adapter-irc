@@ -30,6 +30,7 @@ from .config import IrcConfig, channel_key
 from .events import message_event, message_id_for
 from .profile import CAPABILITIES, VERSION
 from .protocols import InboundLine, OutboundLine, SendCancelled, validate_stop_timeout
+from .session import STOPPED_BEFORE_READY_WORDING
 
 if TYPE_CHECKING:
     from medre.core.rendering.renderer import RenderingResult
@@ -49,6 +50,11 @@ def startup_reason(exc: Exception) -> str:
             return message
         return "IRC registration did not complete; check the adapter configuration"
     if isinstance(exc, AdapterSendError):
+        if str(exc) == STOPPED_BEFORE_READY_WORDING:
+            return (
+                "IRC startup was interrupted by a stop; the session was "
+                "retired before it became ready"
+            )
         return "IRC registration did not complete; the network is unreachable"
     return "IRC startup did not complete"
 

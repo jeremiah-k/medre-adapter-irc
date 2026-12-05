@@ -27,6 +27,11 @@ _logger = logging.getLogger(__name__)
 
 _QUEUE_FULL_WARNING = "IRC inbound queue is full; message was not admitted"
 
+#: Raised when the session's own stop retired a startup that had not yet
+#: reached readiness; the caller cancelled nothing (M-2). The adapter's
+#: startup_reason maps this wording to a stop record, never "unreachable".
+STOPPED_BEFORE_READY_WORDING = "IRC session stopped before readiness settled"
+
 
 class _SessionPhase(Enum):
     """Reconnect-loop lifecycle; health is a separate native observation."""
@@ -201,7 +206,7 @@ class IrcSession:
                 or self._connection is None
                 or not self._connection.ready
             ):
-                raise AdapterSendError("IRC session stopped before readiness settled")
+                raise AdapterSendError(STOPPED_BEFORE_READY_WORDING)
             self._transition(_SessionPhase.ACTIVE)
         except TimeoutError:
             try:
@@ -211,6 +216,20 @@ class IrcSession:
             raise AdapterSendError(
                 "Timed out waiting for IRC registration and channel joins"
             ) from None
+        except asyncio.CancelledError:
+            try:
+                await self._stop_owned(5.0, ready)
+            except Exception:
+                _logger.warning("IRC startup cleanup retains unfinished native work")
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0 and self._stop_requested:
+                # stop() cancelled the readiness future from its own
+                # cleanup; the caller never cancelled anything. Surface the
+                # typed outcome instead of a bare CancelledError, which a
+                # structured supervisor would read as cancellation of the
+                # caller's own scope (M-2).
+                raise AdapterSendError(STOPPED_BEFORE_READY_WORDING) from None
+            raise
         except BaseException:
             try:
                 await self._stop_owned(5.0, ready)

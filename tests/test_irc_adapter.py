@@ -421,6 +421,16 @@ async def test_startup_reason_wording():
     assert startup_reason(RuntimeError("other")).startswith("IRC startup")
 
 
+async def test_startup_reason_distinguishes_stopped_from_unreachable():
+    """A raced stop is a stop record; only transport failure is unreachable."""
+    stopped = startup_reason(
+        AdapterSendError("IRC session stopped before readiness settled")
+    )
+    assert "interrupted by a stop" in stopped
+    assert "unreachable" not in stopped
+    assert "unreachable" in startup_reason(AdapterSendError("timeout"))
+
+
 async def test_untagged_identical_live_lines_are_not_conflated():
     instance, admitted = accepting_adapter()
     await instance._admit_line(wire_line())
