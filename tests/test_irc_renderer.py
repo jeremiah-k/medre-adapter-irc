@@ -188,14 +188,16 @@ async def test_wire_bound_never_exceeds_one_line(renderer, config, render_contex
 async def test_budget_cannot_leave_only_attribution(
     renderer, config, render_context, overhead
 ):
-    renderer._configs[TARGET] = replace(config, max_text_bytes=PREFIX_BYTES + overhead)
+    renderer._configs[TARGET] = replace(
+        config, max_text_bytes=PREFIX_BYTES + overhead, relay_prefix="[MA] {sender}: "
+    )
     with pytest.raises(ValueError, match="no room for the message body"):
         await render(renderer, render_context(), message(text="🌍"))
 
 
-async def test_empty_body_stays_empty_without_attribution(renderer, render_context):
-    result = await render(renderer, render_context(), message(text=""))
-    assert result.payload["text"] == ""
+async def test_empty_body_is_refused(renderer, render_context):
+    with pytest.raises(ValueError, match="nonempty|empty|blank"):
+        await render(renderer, render_context(), message(text="\x00"))
 
 
 async def test_fallback_strategy_is_reported(renderer, render_context):

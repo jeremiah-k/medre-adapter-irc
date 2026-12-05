@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import ssl
 from dataclasses import dataclass, field
 from typing import Any, Self, cast
 
@@ -18,10 +19,8 @@ SAMPLE_CHANNEL = "#medre"
 CHANNEL_PATTERN = re.compile(r"#(?![ \x07,])[^\x00-\x1f\x07, :]{1,49}\Z")
 NICK_PATTERN = re.compile(r"[A-Za-z_`\[\]\\^{}|][A-Za-z0-9_`\[\]\\^{}|\-]{0,62}")
 SASL_MECHANISMS = ("PLAIN", "EXTERNAL")
-# The client tags every outbound line with the 10-byte client-only block
-# "@+medre=1 ". The heaviest legal wire line is therefore
-# "@+medre=1 PRIVMSG " (18) + the longest configured channel (50) + " :"
-# (2) + body + CRLF (2) <= 512, leaving at most 440 body bytes.
+# Reserve ten bytes for optional IRCv3 correlation on the longest legal
+# channel. The client also checks the actual encoded wire form before sending.
 TEXT_BYTES_LIMIT = 440
 MAX_TEXT_BYTES_DEFAULT = 400
 
@@ -32,7 +31,11 @@ def parse_address(value: object) -> str:
     Configuration keeps the exact operator spelling; nothing normalizes
     identities here. Case-insensitive comparison uses :func:`channel_key`.
     """
-    if not isinstance(value, str) or CHANNEL_PATTERN.fullmatch(value) is None:
+    if (
+        not isinstance(value, str)
+        or CHANNEL_PATTERN.fullmatch(value) is None
+        or len(value.encode("utf-8")) > 50
+    ):
         raise ValueError("expected a quoted IRC channel name such as '#medre'")
     return value
 
@@ -44,8 +47,10 @@ def channel_key(value: str) -> str:
     folds ``[]\\^`` to ``{}|~``. A route can therefore never alias two
     spellings of the same channel past this key.
     """
-    table = str.maketrans("[]\\^", "{}|~")
-    return value.lower().translate(table)
+    table = str.maketrans(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ[]\\^", "abcdefghijklmnopqrstuvwxyz{}|~"
+    )
+    return value.translate(table)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +101,32 @@ class IrcConfig:
                 config_cls=cls,
             ).config,
         )
+
+    def validate_credentials(self) -> None:
+        """Validate effective deployment credentials without logging their values."""
+        if self.sasl_mechanism == "PLAIN":
+            if not self.sasl_username or not self.sasl_password:
+                raise RuntimeError(
+                    "IRC SASL PLAIN requires sasl_username and sasl_password"
+                )
+        elif not self.tls_client_cert:
+            raise RuntimeError(
+                "IRC SASL EXTERNAL requires a client certificate (tls_client_cert)"
+            )
+        if bool(self.tls_client_cert) != bool(self.tls_client_key):
+            raise RuntimeError(
+                "IRC TLS requires both tls_client_cert and tls_client_key"
+            )
+        if self.tls_client_cert:
+            try:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.load_cert_chain(
+                    self.tls_client_cert, self.tls_client_key, password=""
+                )
+            except (OSError, ValueError):
+                raise RuntimeError(
+                    "IRC TLS client certificate and key could not be loaded"
+                ) from None
 
     def validate(self) -> Self:
         # Types and shape only.  Credential presence is a deployment state,

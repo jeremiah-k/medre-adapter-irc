@@ -39,17 +39,21 @@ from medre.core.rendering.text_helpers import (
     truncate_text_bytes,
 )
 
+from .config import TEXT_BYTES_LIMIT, parse_address
+
 if TYPE_CHECKING:
     from .config import IrcConfig
 
 _TEXT_RENDERER = TextRenderer()
 
-# One wire line is 512 bytes including CRLF. The outbound tag block
-# ("@+medre=1 ", 10 bytes), the PRIVMSG command and the longest legal
-# channel (50 bytes) leave at most 440 body bytes; the adapter declares
-# ``CAPABILITIES.max_text_bytes`` with the same bound so planning never
-# budgets a body the client would have to refuse.
-TEXT_BYTES_LIMIT = 440
+
+def _one_line(text: str) -> str:
+    return (
+        text.replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\x00", "")
+    )
 
 
 class IrcRenderer:
@@ -104,16 +108,19 @@ class IrcRenderer:
         # arithmetic, so what core approved is exactly what goes on the
         # wire. The connection still refuses any control character that
         # reaches it, as the backstop behind this guarantee.
-        text = (
-            text.replace("\r\n", " ")
-            .replace("\r", " ")
-            .replace("\n", " ")
-            .replace("\x00", "")
-        )
+        text = _one_line(text)
+        if not text.strip():
+            raise ValueError("IRC message text must not be empty")
+        budget = min(adapter_config.max_text_bytes, TEXT_BYTES_LIMIT)
+        if ctx.max_text_bytes is not None:
+            budget = min(budget, ctx.max_text_bytes)
+        if ctx.target_channel is not None:
+            target = parse_address(ctx.target_channel)
+            # 512 includes CRLF and the optional shortest correlation tag.
+            budget = min(budget, 512 - len(target.encode("utf-8")) - 22)
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
         prefix_template = adapter_config.relay_prefix
-        has_body = bool(text)
         apply_prefix = prefix_template != "" and bool(text.strip())
         resolved_prefix_template = ""
         rendered_prefix = ""
@@ -154,22 +161,29 @@ class IrcRenderer:
                     prefix_template, attr, truncatable=TRUNCATABLE_RELAY_LABELS
                 )
             resolved_prefix_template = prefix_result.template_used
-            rendered_prefix = prefix_result.rendered_prefix
+            rendered_prefix = _one_line(prefix_result.rendered_prefix)
             prefix_formatting_error = prefix_result.formatting_error
             prefix_vars_used = prefix_result.variables_used
             prefix_vars_missing = prefix_result.missing_variables
             prefix_vars_unknown = prefix_result.unknown_variables
             if prefix_formatting_error:
                 raise ValueError(f"Invalid relay_prefix: {prefix_formatting_error}")
+            # Default attribution is optional. Preserve a valid body if its
+            # generated prefix would otherwise consume the entire budget.
+            first_body = text[: len(text) - len(text.lstrip()) + 1]
+            if (
+                prefix_template is None
+                and len((rendered_prefix + first_body).encode("utf-8")) > budget
+            ):
+                rendered_prefix = ""
             text = rendered_prefix + text
 
-        budget = min(adapter_config.max_text_bytes, TEXT_BYTES_LIMIT)
         original_length = len(text)
         text, truncated_chars = truncate_text(text, max_text_chars=None)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, budget)
         was_truncated = bool(truncated_chars) or bool(truncated_bytes)
-        if has_body and len(text.encode("utf-8")) <= len(
-            rendered_prefix.encode("utf-8")
+        if not text[len(rendered_prefix) :].strip() or not text.startswith(
+            rendered_prefix
         ):
             raise ValueError("IRC text budget leaves no room for the message body")
 

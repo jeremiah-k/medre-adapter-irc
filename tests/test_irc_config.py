@@ -211,3 +211,11 @@ assert coverage.state_class == "stateless_local"
         check=True,
         timeout=15,
     )
+
+
+def test_channel_budget_is_utf8_and_folding_is_ascii_only():
+    with pytest.raises(ValueError):
+        IrcConfig("bridge", "irc.example.org", ("#" + "é" * 25,)).validate()
+    cfg = IrcConfig("bridge", "irc.example.org", ("#É", "#é")).validate()
+    assert cfg.channels == ("#É", "#é")
+    assert not IrcConfig("bridge", "irc.example.org", ("#É",)).is_allowed("#é")

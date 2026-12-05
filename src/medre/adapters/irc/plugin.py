@@ -32,7 +32,7 @@ def adapter_spec() -> AdapterSpec:
         dependency_probe=None,
         distribution="pydle",
         import_names=("pydle",),
-        sdk_import_roots=("pydle", "pure_sasl"),
+        sdk_import_roots=("pydle", "puresasl"),
         native_namespace_reader=SymbolRef(f"{package}.events", "namespace"),
         versioned_namespace_reader=SymbolRef(f"{package}.events", "versioned"),
         attribution_projector=SymbolRef(f"{package}.events", "attribution"),
