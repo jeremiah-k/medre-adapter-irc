@@ -116,7 +116,13 @@ class IrcRenderer:
             budget = min(budget, ctx.max_text_bytes)
         if ctx.target_channel is not None:
             target = parse_address(ctx.target_channel)
-            # 512 includes CRLF and the optional shortest correlation tag.
+            # 512 includes CRLF and a reserve for the correlation tag. The
+            # real per-write tag block is 41 bytes (@+medre=<32 hex> plus a
+            # space), so on the longest legal channel a ceiling-sized body
+            # leaves no room for it: the client then sends the line
+            # untagged and delivery confirms as local_transport only. This
+            # is stated in docs/setup.md; the reserve keeps the promised
+            # body budget independent of the negotiated tag size.
             budget = min(budget, 512 - len(target.encode("utf-8")) - 22)
         is_fallback = ctx.delivery_strategy == "fallback_text"
 

@@ -41,10 +41,15 @@ refused at registration. Channel identity always folds with RFC1459 rules
 (the conservative choice: it merges at least as much as ASCII does), and a
 network that advertises no case mapping defaults to RFC1459 folding.
 Channel names occupy at most 50 UTF-8 bytes. A refused initial join leaves
-partial membership degraded; if no channel joined, startup fails. While any
-configured channel is unjoined, sends are refused before writing. Only joined
-channels can supply ingress. Pre-start server-timestamped history is durably
-suppressed rather than routed.
+partial membership degraded; if no channel joined, startup fails. Outbound is
+gated per destination: a refused or kicked join of one configured channel is
+retried at a bounded rate and delivery to the channels that are still joined
+continues, while a delivery aimed at the unjoined channel is refused as a
+transient error until the join succeeds. Only joined channels can supply
+ingress. Pre-start server-timestamped history is durably suppressed rather
+than routed. Near the wire ceiling on a long channel the per-write
+correlation tag cannot fit, so such deliveries confirm as local transport
+even when the relay succeeds.
 
 Remote-service confirmation requires the server to return the unique
 client-only correlation tag and a `msgid`; otherwise confirmation is local

@@ -38,7 +38,12 @@
    folding, but keep the configured spelling in both the allowlist and the
    route. The adapter accepts networks advertising RFC1459 or ASCII case
    mapping (refusing any other advertised mapping) rather than aliasing
-   distinct channels.
+   distinct channels; ergo 2.7.0 — the reference deployment for this
+   adapter — advertises `CASEMAPPING=ascii`, which is accepted. The IRC
+   server's clock must not lag the bridge's clock: a line stamped (by
+   server-time) before the bridge started is treated as history and
+   withheld from live relay, so a lagging server clock misclassifies live
+   lines for the length of the skew after start.
 4. Put the Matrix credentials under the bridge's private MEDRE home. Use
    a dedicated Matrix account with access to the room.
 
@@ -98,6 +103,20 @@ the SASL password and certificate key paths — the password must not appear.
   between a server-forced nick change and the client observing it, the
   bridge's own echo could be classified as foreign. Correlation is only
   used to confirm a write, not to infer sender identity.
+- Per-write echo correlation needs the client-only correlation tag to fit
+  the 512-byte wire line. The tag block is 41 bytes; with the longest
+  legal channel (50 bytes) and a ceiling-sized body it cannot fit, so the
+  line is sent untagged and its delivery confirms as `local_transport`
+  (unconfirmed) even though the relay succeeded. Bodies above roughly
+  `512 - target - 63` bytes on a channel of `target` bytes deliver without
+  per-write correlation.
+- A kicked or refused join of one configured channel is retried at a
+  bounded rate (the reconnect backoff floor and cap) for as long as the
+  connection lives. Delivery stays per destination while that happens:
+  channels that are still joined keep relaying, deliveries aimed at the
+  unjoined channel are refused transiently, and health reads `degraded`
+  until every configured channel is joined again. The bridge is never
+  wedged by a single refused join.
 - pydle applies the IRCv3 tag unescape table in tag order; values crafted
   with overlapping escapes can decode differently from strict
   implementations (upstream behaviour; the bridge never re-unescapes
