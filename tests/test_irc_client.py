@@ -936,6 +936,68 @@ async def test_sasl_payload_never_reaches_the_debug_log(server, tls_paths, caplo
     await connection.close()
 
 
+async def test_echo_for_another_channel_never_confirms_a_send(server, tls_paths):
+    """Echo correlation is per channel: an A-channel echo cannot confirm a
+    send to B (suite-blind mutation found by R2: the channel check in
+    `_resolve_pending_echo` could be removed with every test passing).
+    """
+    cert, key = tls_paths
+    caps = (
+        "sasl server-time message-tags multi-prefix extended-join "
+        "account-tag cap-notify"
+    )
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        advertised_caps=caps,
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        module = _load()
+        config = make_config(instance, channels=("#alpha", "#beta"))
+        connection = module.IrcClient(
+            config,
+            Recorder(),
+            tls_context_factory=client_tls_context_factory(cert),
+        )
+        await connection.open()
+        send_task = asyncio.ensure_future(
+            connection.send(_outbound("#beta", "correlate me"))
+        )
+        await wait_until(
+            lambda: any("PRIVMSG #beta" in line for line in instance.received),
+            timeout=4,
+        )
+        # The same body, echoed for the OTHER channel: must not confirm.
+        await instance.send_line(":medrebot!bridge@fake PRIVMSG #alpha :correlate me")
+        await asyncio.sleep(0.2)
+        assert not send_task.done()
+        # The matching beta echo confirms with the server's msgid.
+        await instance.send_line(
+            "@msgid=iso-1 :medrebot!bridge@fake PRIVMSG #beta :correlate me"
+        )
+        msgid = await asyncio.wait_for(send_task, 4)
+        assert msgid == "iso-1"
+        await connection.close()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
+async def test_empty_body_is_refused_before_any_write(server, tls_paths):
+    """An empty or blank body is refused permanently with nothing written
+    (suite-blind mutation found by R2: removing the refusal passed every
+    other test)."""
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    del server.received[:]
+    for body in ("", "   "):
+        with pytest.raises(Exception) as excinfo:
+            await connection.send(_outbound("#medre", body))
+        assert excinfo.type.__name__ == "AdapterPermanentError"
+    assert server.received == []
+    assert connection.failed is False
+    await connection.close()
 async def test_send_after_close_is_transient(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
