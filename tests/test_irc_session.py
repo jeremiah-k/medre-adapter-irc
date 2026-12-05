@@ -695,7 +695,14 @@ async def test_healthy_connection_loss_logs_one_warning_with_the_delay():
     assert len([r for r in records if r.levelno == logging.WARNING]) == 1
 
 
-async def test_native_health_loss_refuses_send_without_a_socket_replacement():
+async def test_degraded_membership_keeps_a_live_connection_delivering():
+    """Partial membership is degraded, never a bridge-wide send wedge (M-3).
+
+    The session requires a live registered connection; per-destination
+    admission happens on the connection, so a configured channel that lost
+    membership no longer blocks delivery to the channels that are still
+    joined. Health reads degraded so operators still see the gap.
+    """
     factory = Factory()
     session = make_session(factory)
     await session.start()
@@ -703,9 +710,9 @@ async def test_native_health_loss_refuses_send_without_a_socket_replacement():
     connection._healthy = False
     assert session.health_snapshot() == "degraded"
     assert session.diagnostics()["health"] == "degraded"
-    with pytest.raises(AdapterSendError, match="not ready"):
-        await session.send(outbound("must not write"))
-    assert connection.send_calls == []
+    msgid = await session.send(outbound("still flows"))
+    assert msgid == "echo-msgid"
+    assert [item.text for item in connection.send_calls] == ["still flows"]
     await session.stop()
 
 

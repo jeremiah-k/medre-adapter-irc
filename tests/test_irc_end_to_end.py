@@ -829,19 +829,81 @@ async def test_nick_exhaustion_stops_adapter_permanently(server, tls_paths):
 # ---------------------------------------------------------------------------
 
 
-async def test_kick_then_refused_rejoin_degrades_without_retry_storm(stack):
+async def test_kick_refused_rejoin_retries_boundedly_and_recovers(stack):
+    """A refused rejoin retries at a bounded rate and rejoins once allowed.
+
+    The wedge this replaces (M-3): one refused rejoin used to leave the
+    channel unjoined forever, wedging outbound delivery until the socket
+    died or the process restarted. Health stays degraded the whole time,
+    and a kick never replaces the connection.
+    """
     await stack.adapter.start(stack.ctx)
     assert await healthy_within(stack) == "healthy"
     stack.server.refused_channels[CHANNEL] = "473"
     await stack.server.kick(CHANNEL, reason="make room")
     assert await health_becomes(stack, "degraded") == "degraded"
     await wait_until(
-        lambda: stack.server.join_attempts.get(CHANNEL, 0) >= 2, timeout=4.0
+        lambda: stack.server.join_attempts.get(CHANNEL, 0) >= 3, timeout=4.0
     )
-    assert stack.server.join_attempts[CHANNEL] == 2  # exactly one rejoin attempt
+    # Retries continue but at a bounded rate: the doubling backoff with a
+    # 0.2 s floor and a 0.5 s cap admits at most three attempts in 0.5 s.
+    attempts_mid = stack.server.join_attempts[CHANNEL]
+    await asyncio.sleep(0.5)
+    attempts_later = stack.server.join_attempts[CHANNEL]
+    assert attempts_later > attempts_mid  # still retrying
+    assert attempts_later <= attempts_mid + 3  # bounded, no storm
     info = await stack.adapter.health_check()
     assert info.health == "degraded"
     assert stack.reconnects() == 0  # a kick never replaces the connection
+    # The ban lifts: the next retry rejoins and health returns.
+    stack.server.refused_channels.clear()
+    assert await health_becomes(stack, "healthy") == "healthy"
+    result = await stack.adapter.deliver(rendered("back on the wire"))
+    assert result.confirmation_level == "remote_service"
+
+
+async def test_partial_membership_delivers_to_still_joined_channels(tls_paths):
+    """Outbound granularity is per destination while health stays degraded.
+
+    With #second kicked and its rejoin refused, deliveries to #medre keep
+    going out and ingress from #medre continues; a delivery aimed at the
+    unjoined channel is refused transiently until its join retry succeeds.
+    The old all-or-nothing rule wedged every channel on one kick (M-3).
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+    )
+    try:
+        built = build_stack(instance, (cert, key), channels=(CHANNEL, "#second"))
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            instance.refused_channels["#second"] = "473"
+            await instance.kick("#second", reason="enforced")
+            assert await health_becomes(built, "degraded") == "degraded"
+            result = await built.adapter.deliver(rendered("to the joined one"))
+            assert result.confirmation_level == "remote_service"
+            with pytest.raises(AdapterSendError):
+                await built.adapter.deliver(
+                    rendered("to the kicked one", target="#second")
+                )
+            await instance.send_privmsg(CHANNEL, "river", "still admitted")
+            await wait_until(
+                lambda: any(
+                    event.payload["text"] == "still admitted"
+                    for event in built.sink.events
+                ),
+                timeout=4.0,
+            )
+            info = await built.adapter.health_check()
+            assert info.health == "degraded"
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
 
 
 # ---------------------------------------------------------------------------

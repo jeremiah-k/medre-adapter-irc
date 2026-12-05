@@ -288,7 +288,7 @@ class _MedreClient(pydle.Client):
         if (
             _ACTIVE_WRITE.get() is not None
             and self._medre is not None
-            and not self._medre.healthy
+            and not self._medre.ready
         ):
             raise AdapterSendError("IRC connection is not available for sending")
         try:
@@ -672,6 +672,8 @@ class IrcClient:
         self._pending_echoes: list[_PendingEcho] = []
         self._joined: set[str] = set()
         self._refused: set[str] = set()
+        # One bounded-rate retry task per refused configured channel (M-3).
+        self._join_retry_tasks: dict[str, asyncio.Task] = {}
         self._last_send_at: float | None = None
         self._background: set[asyncio.Task] = set()
         # Fragments of an in-flight 302 CAP LS listing (see on_raw_cap_ls).
@@ -859,6 +861,7 @@ class IrcClient:
             if client.connection is not None:
                 await self._disconnect_quietly(client)
             await self._cancel_background()
+            self._join_retry_tasks.clear()
             await self._await_read_loop()
             await self._drain_raw_tasks()
             writer = self._retiring_writer
@@ -898,8 +901,18 @@ class IrcClient:
             raise AdapterPermanentError(
                 "IRC line exceeds the 512-byte wire budget; refusing to split"
             )
-        if not self.healthy:
+        if not self.ready:
             raise AdapterSendError("IRC connection is not available for sending")
+        key = channel_key(target)
+        if key not in self._joined:
+            # Per-destination membership gate (M-3): a still-joined channel
+            # keeps delivering while another configured channel is unjoined
+            # (degraded, never blocked); an unjoined destination is refused
+            # transiently until its join retry succeeds.
+            raise AdapterSendError(
+                f"IRC channel {target} is not joined; "
+                "delivery refused until the join retry succeeds"
+            )
         loop = asyncio.get_running_loop()
         pending: _PendingEcho | None = None
         echo_expected = False
@@ -907,7 +920,7 @@ class IrcClient:
             async with asyncio.timeout(self._config.send_timeout_seconds):
                 async with self._send_lock:
                     await self._respect_pace()
-                    if not self.healthy:
+                    if not self.ready or channel_key(target) not in self._joined:
                         raise AdapterSendError(
                             "IRC connection is not available for sending"
                         )
@@ -1104,6 +1117,9 @@ class IrcClient:
             return
         self._joined.add(key)
         self._refused.discard(key)
+        task = self._join_retry_tasks.pop(key, None)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
         logger.info("Joined IRC channel %s", channel)
         self._settle_open()
 
@@ -1116,7 +1132,8 @@ class IrcClient:
             return
         self._joined.discard(key)
         self._refused.add(key)
-        logger.warning("IRC refused the join of %s; leaving it unjoined", channel)
+        logger.warning("IRC refused the join of %s; retrying at a bounded rate", channel)
+        self._schedule_join_retry(channel)
         self._settle_open()
 
     def _on_own_kick(self, channel: str, by: str, reason: str | None) -> None:
@@ -1132,13 +1149,62 @@ class IrcClient:
             self._spawn(self._rejoin(channel))
 
     async def _rejoin(self, channel: str) -> None:
-        """One immediate rejoin per kick; refusal leaves the channel unjoined."""
+        """One immediate rejoin per kick; refusal hands over to the retries."""
         try:
             await self._client.join(channel)
         except pydle.AlreadyInChannel:
             self._on_own_join(channel)
         except Exception as exc:
             logger.warning("Rejoin of %s failed: %s", channel, type(exc).__name__)
+
+    def _schedule_join_retry(self, channel: str) -> None:
+        """Keep one bounded-rate retry task per refused configured channel."""
+        key = channel_key(channel)
+        existing = self._join_retry_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+        self._join_retry_tasks[key] = self._spawn(self._retry_join(channel))
+
+    async def _retry_join(self, channel: str) -> None:
+        """Retry a refused join at a bounded rate while the connection lives.
+
+        A refused join used to leave the channel unjoined until the socket
+        died, wedging outbound delivery to it for the lifetime of the
+        connection (M-3). The delay follows the same bounded doubling as
+        the session's reconnect backoff and resets only through a fresh
+        refusal schedule; the loop exits when the channel joins, the
+        connection dies, or the client closes, so no task is left behind.
+        """
+        key = channel_key(channel)
+        delay = self._config.reconnect_delay_seconds
+        try:
+            while (
+                not self._closed
+                and not self._closed_event.is_set()
+                and key not in self._joined
+                and self._client.connected
+            ):
+                await asyncio.sleep(delay)
+                if (
+                    self._closed
+                    or self._closed_event.is_set()
+                    or key in self._joined
+                    or not self._client.connected
+                ):
+                    return
+                logger.debug("Retrying the join of %s", channel)
+                try:
+                    await self._client.join(channel)
+                except pydle.AlreadyInChannel:
+                    self._on_own_join(channel)
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        "Rejoin of %s failed: %s", channel, type(exc).__name__
+                    )
+                delay = min(delay * 2, self._config.reconnect_max_delay_seconds)
+        finally:
+            self._join_retry_tasks.pop(key, None)
 
     def _on_socket_gone(self) -> None:
         if (

@@ -443,8 +443,12 @@ class IrcSession:
             self._phase is not _SessionPhase.ACTIVE
             or connection is None
             or self._connection_token is None
-            or not connection.healthy
+            or not connection.ready
         ):
+            # Per-destination admission happens on the connection (M-3):
+            # the session only requires a live registered connection, so a
+            # channel that is still joined keeps delivering while another
+            # configured channel is unjoined and health reads degraded.
             raise AdapterSendError("IRC session is not ready")
         text = line.text
         budget = min(self.config.max_text_bytes, _TEXT_BYTES_LIMIT)
@@ -467,7 +471,7 @@ class IrcSession:
                     if (
                         self._phase is not _SessionPhase.ACTIVE
                         or connection is not self._connection
-                        or not connection.healthy
+                        or not connection.ready
                     ):
                         raise AdapterSendError("IRC session is not ready")
                     self._next_send_at = loop.time() + self.config.send_pace_seconds
@@ -478,7 +482,7 @@ class IrcSession:
         if (
             self._phase is not _SessionPhase.ACTIVE
             or connection is not self._connection
-            or not connection.healthy
+            or not connection.ready
         ):
             raise AdapterSendError("IRC session is not ready")
         try:
