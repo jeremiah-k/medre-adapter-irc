@@ -3,12 +3,15 @@
 1. Create the network account the bridge will use. Enable SASL on the
    account: PLAIN with a password, or EXTERNAL/CertFP with a client
    certificate. Register or arrange invites for the bridged channels, and
-   confirm the network offers the IRCv3 capabilities the bridge negotiates:
-   `sasl`, `message-tags`, `echo-message`, `server-time`, `multi-prefix`,
-   `extended-join`, `account-tag` and `cap-notify` (only `sasl` is
-   required; the rest are optional and their absence degrades gracefully —
-   without `account-tag`, for example, the account of a line's author is
-   not decoded).
+   confirm the network offers the IRCv3 capabilities the bridge asks for
+   and uses: `sasl`, `message-tags`, `echo-message`, `server-time`,
+   `account-tag`, `multi-prefix`, `extended-join` and `cap-notify` (only
+   `sasl` is required; the rest are optional and their absence degrades
+   gracefully — without `account-tag`, for example, the account of a
+   line's author is not decoded). pydle's stock feature mixins also
+   request `account-notify`, `away-notify`, `chghost`, `invite-notify`
+   and `userhost-in-names` whenever advertised; relaying does not depend
+   on those five, and ergo 2.7.0 ACKed all thirteen.
 2. Create a private working directory. Set `ADAPTER_WHEEL` to the absolute
    path of the adapter wheel. To build it from a source checkout, run
    `python -m pip wheel --no-deps --wheel-dir dist .` in that checkout.
@@ -70,6 +73,15 @@ the SASL password and certificate key paths — the password must not appear.
 
 ## Known limitations of the first release
 
+- The 440-byte ceiling bounds the attribution prefix plus body as the
+  bridge writes them. When the IRC server relays the line to other
+  members it prepends the sender's `nick!user@host` prefix, so with the
+  longest legal nick, user and host names an ircd enforcing 512 bytes on
+  relayed lines may cut the tail of a ceiling-sized message. Measured
+  intact on ergo 2.7.0 with a 23-character nick, a 25-character cloak
+  and the channel `#medre`; a longer nick in the same campaign had its
+  tail cut by the server. The ceiling and the 400-byte default are
+  unchanged.
 - Without a server `msgid` tag, a line's identity is a digest of channel,
   nick, text and timestamp; collision-free deduplication then relies on the
   preserved (millisecond) server-time precision, and two identical lines

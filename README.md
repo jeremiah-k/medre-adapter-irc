@@ -14,11 +14,15 @@ delivery: an outbound body is truncated, with its relay attribution prefix,
 to the adapter's byte budget inside the IRC line limit — the adapter never
 splits a delivery across lines. TLS on every connection. Authentication by
 SASL PLAIN (username and password) or SASL EXTERNAL (client certificate).
-The bridge negotiates the `sasl`, `message-tags`, `echo-message`,
-`server-time`, `multi-prefix`, `extended-join`, `account-tag` and
+The bridge asks for and uses the `sasl`, `message-tags`, `echo-message`,
+`server-time`, `account-tag`, `multi-prefix`, `extended-join` and
 `cap-notify` capabilities (all optional except `sasl`: a server that offers
-fewer of them still works, with fewer decoded message facts), never relays
-its own lines back, and prefers the server timestamp. A server-time tag that
+fewer of them still works, with fewer decoded message facts). pydle's stock
+feature mixins additionally request `account-notify`, `away-notify`,
+`chghost`, `invite-notify` and `userhost-in-names` whenever the server
+advertises them; relaying does not depend on those five. ergo 2.7.0 ACKed
+all thirteen. The bridge never relays its own lines back, and prefers the
+server timestamp. A server-time tag that
 is missing, unparsable or naive never loses the line: it is counted as
 `invalid_time_tag` in the adapter diagnostics and the session clock is used.
 TLS verification always uses the system trust store, and an authentication

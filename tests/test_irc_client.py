@@ -1371,3 +1371,139 @@ async def test_close_absorbs_an_exception_from_the_live_read_task(
     assert any("ConnectionResetError" in message for message in absorbed)
     assert "RST after QUIT" not in "".join(absorbed)  # class only, no payload
     await asyncio.wait_for(connection.wait_closed(), 2.0)
+
+
+# ---------------------------------------------------------------------------
+# Capability negotiation: the exact requested set (docs truth pin)
+# ---------------------------------------------------------------------------
+
+#: Everything pydle's feature mixins plus the adapter's own handlers ask
+#: for when a server advertises it — the set real ergo 2.7.0 was asked
+#: for and ACKed during the hardware qualification.
+ALL_ADVERTISED = (
+    "server-time cap-notify account-tag invite-notify message-tags sasl "
+    "chghost extended-join away-notify userhost-in-names multi-prefix "
+    "echo-message account-notify"
+)
+
+#: What the adapter itself uses for relaying (the capability list the
+#: documentation names).
+ADAPTER_USED = frozenset(
+    {
+        "sasl",
+        "message-tags",
+        "echo-message",
+        "server-time",
+        "account-tag",
+        "multi-prefix",
+        "extended-join",
+        "cap-notify",
+    }
+)
+
+#: The five extras pydle's stock feature mixins request; relaying does
+#: not depend on any of them (the inbound decode path reads only channel
+#: PRIVMSG messages plus the time/msgid/account tags).
+PYDLE_MIXIN_EXTRAS = frozenset(
+    {"account-notify", "away-notify", "chghost", "invite-notify", "userhost-in-names"}
+)
+
+
+async def test_requested_capability_set_is_pinned(tls_paths):
+    """Pin the exact CAP REQ set so the docs cannot drift again.
+
+    The adapter itself asks for eight capabilities; pydle's stock feature
+    mixins add five more whenever the server advertises them. ergo 2.7.0
+    ACKed all thirteen.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        advertised_caps=ALL_ADVERTISED,
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        requests = [line for line in instance.received if line.startswith("CAP REQ")]
+        assert len(requests) == 1
+        requested = frozenset(requests[0].split(":", 1)[1].split())
+        assert requested == ADAPTER_USED | PYDLE_MIXIN_EXTRAS
+        acked = connection._client._capabilities
+        assert all(acked.get(name) is True for name in requested)
+        await connection.close()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
+async def test_adapter_subset_request_when_server_offers_less(tls_paths):
+    """A server advertising only the documented eight gets exactly those."""
+    cert, key = tls_paths
+    caps = "sasl echo-message server-time message-tags multi-prefix extended-join account-tag cap-notify"
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        advertised_caps=caps,
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        requests = [line for line in instance.received if line.startswith("CAP REQ")]
+        assert len(requests) == 1
+        requested = frozenset(requests[0].split(":", 1)[1].split())
+        assert requested == ADAPTER_USED
+        await connection.close()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
+async def test_server_error_line_kills_connection_without_false_records(
+    server, tls_paths, caplog
+):
+    """The oper-KILL shape: the server sends ERROR and closes.
+
+    On real ergo the KILL leg delivers `ERROR :Killed (...)` before the
+    connection dies: pydle routes that to on_data_error, which logs
+    "Encountered error on socket." at ERROR and then — after
+    _reset_attributes swapped the logger — "Unexpected disconnect.
+    Giving up." on the module logger. Both are false under session-owned
+    reconnection; the adapter owns the server's reason instead: exactly
+    one WARNING carrying the server's text.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    with caplog.at_level(logging.DEBUG):
+        # ergo echoes the bridge's own QUIT line back first (it routes
+        # through pydle's on_raw_quit as an EXPECTED disconnect), then
+        # delivers the ERROR reason, then closes.
+        await server.send_line(
+            ":medrebot!bridge@fake QUIT :Killed (qualification test)"
+        )
+        await server.send_line("ERROR :Killed (qualification test)")
+        await server.drop_connection()
+        await wait_until(lambda: connection._client._read_task.done(), timeout=4)
+        await asyncio.wait_for(connection.close(), 5.0)
+    false_stories = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and (
+            "Giving up" in record.getMessage()
+            or "Attempting to reconnect" in record.getMessage()
+            or "Encountered error on socket" in record.getMessage()
+        )
+    ]
+    assert false_stories == []
+    reasons = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "Killed (qualification test)" in record.getMessage()
+    ]
+    assert len(reasons) == 1, reasons
+    await asyncio.wait_for(connection.wait_closed(), 2.0)
+    await assert_no_leftover_tasks(server)
