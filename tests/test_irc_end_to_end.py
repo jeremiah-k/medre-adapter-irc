@@ -397,6 +397,65 @@ async def test_server_advertising_ascii_casemapping_registers_and_relays(tls_pat
         await instance.stop()
 
 
+async def test_server_advertising_rfc1459_casemapping_registers_and_relays(
+    tls_paths,
+):
+    """The explicitly advertised RFC1459 mapping registers and relays."""
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+        isupport_lines=["CASEMAPPING=rfc1459 NETWORK=FakeNet"],
+    )
+    try:
+        built = build_stack(instance, (cert, key))
+        try:
+            await built.adapter.start(built.ctx)
+            assert await healthy_within(built) == "healthy"
+            connection = built.adapter._session._connection
+            assert connection._client.network == "FakeNet"
+            result = await built.adapter.deliver(rendered("hello over rfc1459"))
+            assert result.confirmation_level == "remote_service"
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
+async def test_server_advertising_unknown_casemapping_is_refused_end_to_end(
+    tls_paths,
+):
+    """A mapping outside {RFC1459, ASCII} fails startup permanently.
+
+    The operator-facing reason names the advertised value and both
+    supported mappings, so an operator can see exactly why the network
+    was refused.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        sasl_username=USER,
+        sasl_password=SECRET,
+        isupport_lines=["CASEMAPPING=cp1252 NETWORK=FakeNet"],
+    )
+    try:
+        built = build_stack(instance, (cert, key))
+        try:
+            with pytest.raises(RuntimeError) as excinfo:
+                await built.adapter.start(built.ctx)
+            wording = str(excinfo.value).lower()
+            assert "cp1252" in wording
+            assert "rfc1459" in wording and "ascii" in wording
+            assert built.adapter._session is None or not (
+                built.adapter._session._accepting
+            )
+        finally:
+            await built.adapter.stop(5.0)
+    finally:
+        await instance.stop()
+
+
 # ---------------------------------------------------------------------------
 # Scenario 5: SASL failure stops with the operator reason, no retry
 # ---------------------------------------------------------------------------
