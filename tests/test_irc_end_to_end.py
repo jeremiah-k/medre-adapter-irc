@@ -1063,12 +1063,40 @@ async def test_hard_ceiling_body_fits_one_wire_line(server, tls_paths):
         wire = client_privmsgs(server)
         assert len(wire) == 1
         encoded = wire[0].encode("utf-8")
-        assert wire[0] == f"PRIVMSG {long_channel} :{body}"
+        # pydle 1.2.0 serializes the trailing " :" form only when the final
+        # parameter is empty, starts with ":" or contains a space
+        # (features/rfc1459/parsing.py, construct()); a spaceless body is a
+        # regular parameter and travels as "PRIVMSG #chan <body>" — equally
+        # RFC-legal. What matters: exactly one wire line, the CRLF included
+        # line within 512 bytes, and the body intact.
+        assert wire[0] in (
+            f"PRIVMSG {long_channel} :{body}",
+            f"PRIVMSG {long_channel} {body}",
+        )
         assert len(encoded) + 2 <= 512  # the line plus CRLF fits RFC 1459
+        # A body with a space takes pydle's trailing-parameter form.
+        spaced = "y" * 200 + " " + "z" * (TEXT_BYTES_LIMIT - 201)
+        assert len(spaced.encode("utf-8")) == TEXT_BYTES_LIMIT
+        space_rendering = await renderer.render(
+            message_event(
+                "source", channel="#source", message_id="ceiling-2", text=spaced,
+                timestamp=built.ctx.clock(), nick="river",
+            ),
+            RenderingContext(
+                target_adapter=built.config.adapter_id, target_channel=long_channel,
+                target_platform="irc", delivery_strategy="direct",
+            ),
+        )
+        assert space_rendering.payload["text"] == spaced
+        assert await built.adapter.deliver(space_rendering) is not None
+        await wait_until(lambda: len(client_privmsgs(server)) == 2)
+        spaced_wire = client_privmsgs(server)[1]
+        assert spaced_wire == f"PRIVMSG {long_channel} :{spaced}"
+        assert len(spaced_wire.encode("utf-8")) + 2 <= 512
         # One byte over the ceiling is refused before any write.
         with pytest.raises(AdapterPermanentError):
             await built.adapter.deliver(rendered(body + "x", target=long_channel))
-        assert client_privmsgs(server) == wire
+        assert len(client_privmsgs(server)) == 2
     finally:
         await built.adapter.stop(5.0)
 
