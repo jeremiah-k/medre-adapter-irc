@@ -461,7 +461,6 @@ class IrcClient:
         self._open_future: asyncio.Future | None = None
         self._open_task: asyncio.Task | None = None
         self._open_succeeded = False
-        self._sasl_deadline_handle: asyncio.TimerHandle | None = None
         self._sasl_failure_seen = False
         self._pending_echoes: list[_PendingEcho] = []
         self._joined: set[str] = set()
@@ -605,7 +604,6 @@ class IrcClient:
             await self._await_read_loop()
             await self._drain_raw_tasks()
         finally:
-            self._cancel_sasl_deadline()
             for pending in self._pending_echoes:
                 if not pending.future.done():
                     pending.future.set_result(None)
@@ -727,43 +725,15 @@ class IrcClient:
     def _remaining(self, deadline: float) -> float:
         return max(deadline - asyncio.get_running_loop().time(), 0.05)
 
-    def _arm_sasl_deadline(self) -> None:
-        """Adapter-owned SASL deadline (pydle's own timer never fires)."""
-        if self._sasl_deadline_handle is not None or self._closed:
-            return
-        loop = asyncio.get_running_loop()
-        budget = max(self._config.connect_timeout_seconds, 1.0)
-        self._sasl_deadline_handle = loop.call_later(
-            budget, self._on_sasl_deadline_fired
-        )
-
-    def _cancel_sasl_deadline(self) -> None:
-        if self._sasl_deadline_handle is not None:
-            self._sasl_deadline_handle.cancel()
-            self._sasl_deadline_handle = None
-
-    def _on_sasl_deadline_fired(self) -> None:
-        self._sasl_deadline_handle = None
-        if self._closed:
-            return
-        self._spawn(
-            self._fail_open(
-                AdapterSendError("IRC SASL negotiation timed out"),
-                log="SASL negotiation did not finish in time; aborting open",
-            )
-        )
-
     async def _on_sasl_failure(self) -> None:
         """One-shot 904/905 handler: end SASL, record, tear down (K R1)."""
         if self._sasl_failure_seen:
             return
         self._sasl_failure_seen = True
-        self._cancel_sasl_deadline()
         await self._client._sasl_end()
         await self._fail_open(AdapterPermanentError(_SASL_WORDING), log=_SASL_WORDING)
 
     def _on_nick_exhausted(self) -> None:
-        self._cancel_sasl_deadline()
         self._spawn(
             self._fail_open(AdapterPermanentError(_NICK_WORDING), log=_NICK_WORDING)
         )
@@ -772,7 +742,6 @@ class IrcClient:
         """on_connect (376/422): SASL check, then JOIN the allowed channels."""
         if self._closed:
             return
-        self._cancel_sasl_deadline()
         if self._sasl_configured and self._client._capabilities.get("sasl") is not True:
             await self._fail_open(
                 AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
@@ -824,7 +793,6 @@ class IrcClient:
             logger.exception("Rejoin of %s failed", channel)
 
     def _on_socket_gone(self) -> None:
-        self._cancel_sasl_deadline()
         if (
             self._open_future is not None
             and not self._open_future.done()
