@@ -213,6 +213,43 @@ class _MedreClient(pydle.Client):
 
     # -- read loop and handler tracking (K B.2/B.12) -----------------------
 
+    _REDACTED = "[redacted]"
+
+    @staticmethod
+    def _redact_outgoing(line: str) -> str:
+        """Mask base64 SASL payloads before a line reaches the DEBUG log.
+
+        pydle logs every outgoing wire line verbatim (``client.py`` _send,
+        ``logger.debug(">> %s", ...)``); the SASL exchange carries the
+        operator's credential base64-encoded, which is trivially decodable.
+        The wire bytes are never touched — only the log rendering is.
+        """
+        parts = line.split(" ")
+        if parts and parts[0] == "AUTHENTICATE" and len(parts) > 1:
+            if parts[1] not in ("PLAIN", "EXTERNAL", "+", "*"):
+                parts[1] = _MedreClient._REDACTED
+            return " ".join(parts)
+        return line
+
+    async def _send(self, input):
+        """pydle's _send with the credential redaction above."""
+        if not isinstance(input, (bytes, str)):
+            input = str(input)
+        if isinstance(input, str):
+            input = input.encode(self.encoding)
+        self.logger.debug(
+            ">> %s",
+            self._redact_outgoing(input.decode(self.encoding, errors="replace")),
+        )
+        try:
+            await self.connection.send(input)
+        except asyncio.TimeoutError:
+            self.logger.error(
+                "send() timed out - connection appears dead, disconnecting"
+            )
+            await self.disconnect(expected=False)
+            raise
+
     async def handle_forever(self):
         """Record the read-loop task so close() can await its exit."""
         self._read_task = asyncio.current_task()

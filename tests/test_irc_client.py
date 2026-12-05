@@ -705,6 +705,29 @@ async def test_sync_receive_callback_is_supported(server, tls_paths, caplog):
     await connection.close()
 
 
+async def test_sasl_payload_never_reaches_the_debug_log(server, tls_paths, caplog):
+    """pydle logs every outgoing line at DEBUG, credentials included.
+
+    The SASL PLAIN response is the credential, base64-encoded — trivially
+    decodable — so the client redacts AUTHENTICATE payload chunks in the
+    log rendering while the wire bytes stay intact (the SASL exchange
+    still succeeds).
+    """
+    config = make_config(server)
+    connection, recorder = make_connection(server, tls_paths)
+    blob = base64.b64encode(b"\x00bridge\x00" + config.sasl_password.encode()).decode()
+    with caplog.at_level(logging.DEBUG):
+        await connection.open()
+    logged = [record.getMessage() for record in caplog.records]
+    outgoing = [message for message in logged if message.startswith(">>")]
+    assert outgoing, "the run must log outgoing lines to prove the redaction"
+    for message in outgoing:
+        assert blob not in message
+    authenticate_lines = [message for message in outgoing if "AUTHENTICATE" in message]
+    assert any("[redacted]" in message for message in authenticate_lines)
+    await connection.close()
+
+
 async def test_send_after_close_is_transient(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
