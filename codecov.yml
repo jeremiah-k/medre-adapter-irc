@@ -1,0 +1,40 @@
+# Coverage targets mirror the MEDRE core codecov style. They stay inert
+# until CI uploads a coverage report; adapter CI does not upload yet.
+coverage:
+  status:
+    project:
+      default:
+        target: 40%
+        threshold: 2%
+    patch:
+      default:
+        target: 40%
+        threshold: 2%
+
+component_management:
+  default_rules:
+    statuses:
+      - type: project
+        target: auto
+        threshold: 3%
+      - type: patch
+        target: 40%
+        threshold: 5%
+
+  individual_components:
+    - component_id: adapter_irc
+      name: IRC Adapter
+      paths:
+        - src/medre/adapters/irc/**
+      statuses:
+        - type: project
+          target: 45%
+          threshold: 6%
+        - type: patch
+          target: 40%
+          threshold: 8%
+
+comment:
+  layout: header, diff, flags, components
+  behavior: default
+  require_changes: false

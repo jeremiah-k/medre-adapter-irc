@@ -1,0 +1,69 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:best-practices"],
+  "enabledManagers": [
+    "pep621",
+    "github-actions",
+    "dockerfile",
+    "docker-compose",
+    "asdf",
+    "custom.regex"
+  ],
+  "timezone": "America/Chicago",
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "automerge": false,
+  "packageRules": [
+    {
+      "description": "requires-python is a deliberate support floor, not a pinnable version: pinning it to one CPython release breaks install on every other supported Python",
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
+    },
+    {
+      "description": "CI workflow python-version values follow the deliberate test matrix (3.11-3.15, minor-level); do not patch-pin them",
+      "matchDepTypes": ["uses-with"],
+      "matchDepNames": ["python"],
+      "enabled": false
+    },
+    {
+      "description": "Keep in-range core releases installable without raising the minimum",
+      "matchPackageNames": ["medre"],
+      "rangeStrategy": "replace"
+    },
+    {
+      "description": "Trunk tool pins are refreshed by deliberate trunk upgrade rounds, not tracked as dependencies",
+      "matchFileNames": [".trunk/trunk.yaml"],
+      "enabled": false
+    },
+    {
+      "description": "Trunk CLI releases carry no upstream release timestamp; track them from the launcher manifest without a minimum age",
+      "matchDatasources": ["custom.trunk-cli"],
+      "minimumReleaseAge": "0 days",
+      "automerge": false
+    },
+    {
+      "description": "Renovate's own tool pin is refreshed with deliberate Trunk toolchain upgrades, not tracked as a dependency",
+      "matchDepNames": ["renovate"],
+      "enabled": false
+    }
+  ],
+  "customDatasources": {
+    "trunk-cli": {
+      "defaultRegistryUrlTemplate": "https://trunk.io/releases/latest",
+      "format": "yaml",
+      "transformTemplates": ["{\"releases\":[{\"version\": $string(version)}]}"]
+    }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track Trunk CLI, plugins and linters from their declared upstream package sources",
+      "managerFilePatterns": ["/^\\.trunk/trunk\\.yaml$/"],
+      "matchStrings": [
+        "(?:@|version:\\s+|ref:\\s+v?)(?<currentValue>[0-9][^\\s]*)\\s+# renovate: datasource=(?<datasource>[a-z.-]+) depName=(?<depName>[^\\s]+)"
+      ],
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    }
+  ]
+}
