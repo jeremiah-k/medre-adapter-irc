@@ -553,7 +553,7 @@ class IrcClient:
                 await self._abort_open(
                     "IRC connection open was cancelled", transient=True
                 )
-                raise AdapterSendError("IRC connection open was cancelled")
+                raise AdapterSendError("IRC connection open was cancelled") from None
             await self._abort_open("IRC connection open was cancelled", transient=True)
             raise
         except ssl.SSLCertVerificationError as exc:

@@ -11,9 +11,7 @@ exercised exactly as deployed.
 """
 
 import asyncio
-import logging
 import pathlib
-from datetime import UTC, datetime
 
 import pytest
 from irc_helpers import (

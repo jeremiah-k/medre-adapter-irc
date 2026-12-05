@@ -338,60 +338,6 @@ async def test_server_without_account_tag_still_connects(tls_paths):
         await instance.stop()
 
 
-async def test_account_tag_is_requested_and_echo_populates_account(server, tls_paths):
-    """account-tag is the eighth negotiated capability, and optional.
-
-    Real ircds attach the ``account`` tag only when account-tag was
-    negotiated (lab-proven against ergo: the echo then carries time and
-    msgid but no account). pydle requests it whenever it is advertised
-    (IRCv3.2Support.on_capability_account_tag_available); the adapter
-    pins that and proves a server without it still connects, with
-    ``account`` honestly absent from the inbound fact.
-    """
-    connection, recorder = make_connection(server, tls_paths)
-    await connection.open()
-    caps = connection._client._capabilities
-    assert caps.get("account-tag") is True
-    requests = [
-        line
-        for line in server.received
-        if line.startswith("CAP REQ") or " CAP REQ " in line
-    ]
-    assert len(requests) == 1 and "account-tag" in requests[0]
-    await server.send_privmsg("#medre", "river", "tagged hello")
-    lines = await recorder.wait(1)
-    assert lines[0].account == "someone"
-    await connection.close()
-
-
-async def test_server_without_account_tag_still_connects(tls_paths):
-    cert, key = tls_paths
-    caps = (
-        "sasl echo-message server-time message-tags multi-prefix "
-        "extended-join cap-notify"
-    )
-    instance = await FakeIrcServer.start(
-        tls_context=build_server_tls_context(cert, key),
-        advertised_caps=caps,
-        sasl_username="bridge",
-        sasl_password="secret",
-    )
-    try:
-        connection, recorder = make_connection(instance, tls_paths)
-        await connection.open()
-        assert connection.healthy is True
-        assert connection.failed is False
-        assert connection._client._capabilities.get("account-tag") is not True
-        await instance.send_privmsg("#medre", "river", "untagged hello")
-        lines = await recorder.wait(1)
-        assert lines[0].account is None
-        assert lines[0].msgid is not None  # message-tags still carried msgid
-        await connection.close()
-        await assert_no_leftover_tasks(instance)
-    finally:
-        await instance.stop()
-
-
 async def test_constructor_mapping_whitelists_pydle_kwargs(server, tls_paths):
     module = _load()
     config = make_config(
@@ -998,6 +944,8 @@ async def test_empty_body_is_refused_before_any_write(server, tls_paths):
     assert server.received == []
     assert connection.failed is False
     await connection.close()
+
+
 async def test_send_after_close_is_transient(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
