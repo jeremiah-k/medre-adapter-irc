@@ -233,5 +233,6 @@ class IrcAdapter(AdapterContract):
             "dropped_inbound": counters.get("dropped_inbound", 0),
             "failed_inbound": counters.get("failed_inbound", 0),
             "filtered_inbound": counters.get("filtered_inbound", 0),
+            "invalid_time_tag": counters.get("invalid_time_tag", 0),
             "reconnects": counters.get("reconnects", 0),
         }

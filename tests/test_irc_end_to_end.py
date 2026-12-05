@@ -871,3 +871,45 @@ async def test_second_session_start_after_completed_stop_is_clean(server, tls_pa
         assert msgid is not None
     finally:
         await session.stop(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Bad server-time tags are counted, never lose a line
+# ---------------------------------------------------------------------------
+
+
+async def test_naive_unparsable_and_missing_time_tags_never_lose_a_line(stack):
+    """A ``time`` tag that cannot yield an aware timestamp must not drop the line.
+
+    R1's P1-3 chain: a naive tag reached CanonicalEvent, which refuses naive
+    timestamps, and the session counted the line as a FAILED admission —
+    silently lost. The policy: parse the tag per IRCv3 server-time; missing,
+    unparsable or naive tags are ignored, the session admits the line on its
+    own clock, and ``invalid_time_tag`` counts the fact in diagnostics.
+    """
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    await stack.server.send_line(
+        "@msgid=badtime-1;account=x;time=2026-12-04T12:00:00 "
+        ":eve!user@host PRIVMSG #medre :naive tag"
+    )
+    await stack.server.send_line(
+        "@msgid=badtime-2;time=not-a-timestamp "
+        ":eve!user@host PRIVMSG #medre :unparsable tag"
+    )
+    await stack.server.send_line(
+        "@msgid=goodtime-1 :eve!user@host PRIVMSG #medre :no tag"
+    )
+    await stack.sink.wait(3)
+    assert [event.payload["text"] for event in stack.sink.events] == [
+        "naive tag",
+        "unparsable tag",
+        "no tag",
+    ]
+    for event in stack.sink.events:
+        assert event.timestamp.tzinfo is not None  # always aware
+        assert event.timestamp.year >= 2026  # the session clock, not 12:00 naive
+    assert stack.sink.provenances == ["live", "live", "live"]
+    diagnostics = stack.adapter.diagnostics()
+    assert diagnostics["invalid_time_tag"] == 2
+    assert diagnostics["failed_inbound"] == 0

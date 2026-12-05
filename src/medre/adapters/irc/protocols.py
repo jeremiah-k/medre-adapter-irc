@@ -35,6 +35,11 @@ class InboundLine:
     the session must never admit it (the bridge never relays its own lines).
     ``action`` marks a CTCP ``ACTION`` payload; the first release does not
     relay actions, so the session drops it and counts it as filtered input.
+    ``timestamp`` is the ``server-time`` tag value when it parses as a
+    timezone-aware ISO 8601 timestamp. A missing, unparsable or naive tag
+    is never allowed to lose the line: the client reports it with
+    ``invalid_time_tag`` set and ``timestamp`` None, the session counts it
+    in ``diagnostics()`` and falls back to its own clock for admission.
     """
 
     channel: str
@@ -47,6 +52,7 @@ class InboundLine:
     timestamp: datetime | None = None
     own: bool = False
     action: bool = False
+    invalid_time_tag: bool = False
 
 
 @dataclass(frozen=True, slots=True)

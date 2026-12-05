@@ -131,6 +131,7 @@ class IrcSession:
         self.dropped_inbound = 0
         self.failed_inbound = 0
         self.filtered_inbound = 0
+        self.invalid_time_tag = 0
         self.reconnects = 0
 
     def _transition(self, phase: _SessionPhase) -> None:
@@ -206,6 +207,11 @@ class IrcSession:
             # the queue, so echoes can never consume admission capacity.
             self.filtered_inbound += 1
             return
+        if line.invalid_time_tag:
+            # The server-time tag was present but unusable (unparsable or
+            # naive). The line is still admitted on the session clock; the
+            # fact is counted so operators can see the source's quality.
+            self.invalid_time_tag += 1
         try:
             self._queue.put_nowait(line)
         except asyncio.QueueFull:
@@ -515,5 +521,6 @@ class IrcSession:
             "dropped_inbound": self.dropped_inbound,
             "failed_inbound": self.failed_inbound,
             "filtered_inbound": self.filtered_inbound,
+            "invalid_time_tag": self.invalid_time_tag,
             "reconnects": self.reconnects,
         }

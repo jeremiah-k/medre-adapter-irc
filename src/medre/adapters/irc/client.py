@@ -76,13 +76,22 @@ def _split_source(source: str) -> tuple[str | None, str | None, str | None]:
 
 
 def _parse_time_tag(value: object) -> datetime | None:
-    """Parse an IRCv3 ``time`` tag (ISO 8601 with ``Z``)."""
+    """Parse an IRCv3 ``time`` tag (ISO 8601 with offset; ``Z`` allowed).
+
+    Only timezone-aware values are timestamps. A missing, unparsable or
+    naive tag yields ``None`` so the session falls back to its clock —
+    a line is never lost because of a bad tag (the adapter counts the
+    fact as ``invalid_time_tag``).
+    """
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
 
 
 def _tag_str(value: object) -> str | None:
@@ -658,7 +667,9 @@ class IrcClient:
         tags = dict(getattr(message, "tags", None) or {})
         msgid = _tag_str(tags.get("msgid"))
         account = _tag_str(tags.get("account"))
-        timestamp = _parse_time_tag(tags.get("time"))
+        raw_time = tags.get("time")
+        timestamp = _parse_time_tag(raw_time)
+        invalid_time_tag = raw_time is not None and timestamp is None
         action = _is_action(text)
         if own and not action:
             self._resolve_pending_echo(key, text, msgid)
@@ -680,6 +691,7 @@ class IrcClient:
                 timestamp=timestamp,
                 own=own,
                 action=action,
+                invalid_time_tag=invalid_time_tag,
             )
         )
         if inspect.isawaitable(outcome):
