@@ -1268,3 +1268,44 @@ async def test_server_error_line_reports_degraded_and_recovers(stack, server, ca
         and "Killed (qualification test)" in record.getMessage()
     ]
     assert len(reasons) == 1, reasons
+
+
+async def test_oper_kill_ordering_records_the_server_reason_once(
+    stack, server, caplog
+):
+    """The exact real-KILL wire ordering: own-QUIT echo, ERROR, then EOF.
+
+    ergo routes a killed client's own QUIT line back before the ERROR line,
+    and the connection then dies (paid round-1 fact 4). pydle's disconnect
+    chain runs synchronously (Connection.disconnect only closes the
+    writer), so the per-message tasks for the echoed QUIT and the ERROR can
+    be queued before a single one of them starts — the reason must still be
+    recorded exactly once, with no false pydle narrative at ERROR, and the
+    session must reconnect to healthy.
+    """
+    await stack.adapter.start(stack.ctx)
+    assert await healthy_within(stack) == "healthy"
+    with caplog.at_level(logging.DEBUG):
+        await server.send_line(":medrebot!bridge@fake QUIT :Killed (qualification test)")
+        await server.send_line("ERROR :Killed (qualification test)")
+        await server.drop_connection()
+        assert await health_becomes(stack, "degraded") == "degraded"
+        assert await health_becomes(stack, "healthy") == "healthy"
+    false_stories = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and (
+            "Giving up" in record.getMessage()
+            or "Attempting to reconnect" in record.getMessage()
+            or "Encountered error on socket" in record.getMessage()
+        )
+    ]
+    assert false_stories == []
+    reasons = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "Killed (qualification test)" in record.getMessage()
+    ]
+    assert len(reasons) == 1, reasons

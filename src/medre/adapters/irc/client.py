@@ -312,13 +312,24 @@ class _MedreClient(pydle.Client):
                 self._medre._on_socket_gone()
 
     async def on_raw(self, message):
-        """Track the per-message task, decode MEDRE facts, then dispatch."""
+        """Track the per-message task, decode MEDRE facts, then dispatch.
+
+        Dispatch always runs, including after the socket is gone: pydle's
+        per-message tasks are created from the reader's parse buffer and a
+        disconnect can complete synchronously (Connection.disconnect only
+        closes the writer) before a queued task ever starts. Dropping a
+        line here would lose the server's own closing story — the ERROR
+        reason WARNING and pydle's expected-disconnect bookkeeping on the
+        echoed QUIT — which is exactly the oper-KILL record operators need.
+        Lines handled after closure are recorded only: every handler that
+        could start a lifecycle action calls pydle's disconnect(), which
+        no-ops once ``connected`` is False, and the ingress decode below
+        fences itself on the closed state, so nothing is resurrected.
+        """
         task = asyncio.current_task()
         assert task is not None and self._medre is not None
         self._raw_tasks.add(task)
         try:
-            if self._medre._closed or self._medre._closed_event.is_set():
-                return
             try:
                 await self._medre._on_raw_message(message)
             except Exception as exc:
