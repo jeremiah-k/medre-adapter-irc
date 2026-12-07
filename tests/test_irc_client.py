@@ -863,6 +863,25 @@ async def test_send_returns_none_without_echo(tls_paths):
         await instance.stop()
 
 
+async def test_send_refuses_ctcp_framed_body(server, tls_paths):
+    """Outbound text opening with U+0001 would reach IRC as a CTCP request.
+
+    The connection refuses CR, LF and NUL before any write; CTCP framing
+    (U+0001) is refused the same way so a relay without a prefix cannot
+    emit a PRIVMSG whose body receiving clients parse as ACTION, VERSION
+    or another CTCP request instead of channel text.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    del server.received[:]
+    with pytest.raises(AdapterPermanentError, match="control characters"):
+        await connection.send(_outbound("#medre", "\x01VERSION\x01"))
+    assert connection.failed is False  # per-delivery refusal, not fatal
+    assert not [line for line in server.received if "PRIVMSG" in line]
+    await connection.close()
+    await assert_no_leftover_tasks(server)
+
+
 async def test_send_refuses_oversize_body(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()

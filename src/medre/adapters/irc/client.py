@@ -947,7 +947,9 @@ class IrcClient:
         if target not in self._config.channels:
             raise AdapterPermanentError("IRC destination must be a configured channel")
         text = line.text
-        if any(character in text for character in ("\r", "\n", "\x00")):
+        # U+0001 opens CTCP framing: a body starting with it would reach
+        # receiving clients as an ACTION/VERSION request, not channel text.
+        if any(character in text for character in ("\r", "\n", "\x00", "\x01")):
             raise AdapterPermanentError(
                 "IRC wire line must not contain control characters"
             )
