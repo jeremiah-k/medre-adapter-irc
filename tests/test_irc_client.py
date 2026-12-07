@@ -1478,8 +1478,16 @@ async def test_read_task_dead_with_exception_closes_cleanly(server, tls_paths, c
     await assert_no_leftover_tasks(server)
 
 
-async def test_quit_write_on_reset_socket_still_completes(tls_paths):
-    """A QUIT write that fails with an OSError subclass is still a close."""
+async def test_quit_write_failure_during_close_still_completes(tls_paths, caplog):
+    """A QUIT write that fails with an OSError is still a bounded close.
+
+    A transport abort does not guarantee the QUIT write itself raises —
+    the client's reader can observe the loss first, in which case close()
+    skips QUIT and the regression passes without exercising the failed
+    write. The failure is injected at the QUIT write boundary, and the
+    test requires the write to have been attempted and its failure to
+    have reached the close path before the cleanup completes.
+    """
     cert, key = tls_paths
     instance = await FakeIrcServer.start(
         tls_context=build_server_tls_context(cert, key),
@@ -1489,11 +1497,28 @@ async def test_quit_write_on_reset_socket_still_completes(tls_paths):
     try:
         connection, _ = make_connection(instance, tls_paths)
         await connection.open()
-        # Reset and enter close() in the same event-loop tick: pydle has
-        # not processed the loss yet, so the QUIT write hits the dead
-        # socket the way it did on ergo.
-        instance.reset_connection()
-        await asyncio.wait_for(connection.close(), 5.0)
+        quit_attempts: list[bytes] = []
+        original_send = connection._client.connection.send
+
+        async def failing_quit_send(data):
+            if isinstance(data, bytes) and data.startswith(b"QUIT"):
+                quit_attempts.append(data)
+                raise OSError("the peer reset the connection mid-QUIT")
+            return await original_send(data)
+
+        connection._client.connection.send = failing_quit_send
+        try:
+            with caplog.at_level(logging.DEBUG):
+                await asyncio.wait_for(connection.close(), 5.0)
+        finally:
+            connection._client.connection.send = original_send
+        assert quit_attempts, "close() must attempt the QUIT write"
+        absorbed = [
+            record.getMessage()
+            for record in caplog.records
+            if "QUIT during close hit a dead socket" in record.getMessage()
+        ]
+        assert absorbed, "the injected failure must reach the close path"
         await asyncio.wait_for(connection.wait_closed(), 2.0)
         await assert_no_leftover_tasks(instance)
     finally:
@@ -1517,7 +1542,7 @@ async def test_unexpected_drop_has_no_false_giveup_records(tls_paths, caplog):
         connection, _ = make_connection(instance, tls_paths)
         await connection.open()
         with caplog.at_level(logging.DEBUG):
-            instance.reset_connection()
+            instance.abort_connection()
             await wait_until(lambda: connection._client._read_task.done(), timeout=4)
             await asyncio.wait_for(connection.close(), 5.0)
     finally:
@@ -1544,11 +1569,15 @@ async def test_rpl_umodeis_does_not_log_unknown_command(server, tls_paths, caplo
     operator log stays quiet without hiding anything (the mode reply is
     pydle's own query answer, not network state the bridge needs).
     """
-    connection, _ = make_connection(server, tls_paths)
+    connection, recorder = make_connection(server, tls_paths)
     with caplog.at_level(logging.INFO):
         await connection.open()
         await server.send_line(":fake 221 medrebot +Zi")
-        await asyncio.sleep(0.2)
+        # Elapsed time does not establish readiness: the 221 is provably
+        # dispatched once a line sent after it has been processed, because
+        # raw messages dispatch in wire order.
+        await server.send_privmsg("#medre", "river", "after the mode reply")
+        await recorder.wait(1)
     unknown = [
         record.getMessage()
         for record in caplog.records

@@ -262,8 +262,9 @@ class FakeIrcServer:
             raise RuntimeError("no client connection is open")
         connection.writer.close()
 
-    def reset_connection(self) -> None:
-        """RST the current client socket, bypassing asyncio's polite close.
+    def abort_connection(self) -> None:
+        """Abruptly close the current client socket, bypassing asyncio's
+        polite close.
 
         transport.abort() would feed EOF to the client's reader (the clean
         path pydle already handles); a kernel-level RST — the raw socket
