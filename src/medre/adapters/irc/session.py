@@ -234,13 +234,16 @@ class IrcSession:
             if (
                 current is not None
                 and current.cancelling() == 0
-                and self._stop_requested
+                and ready.cancelled()
             ):
-                # stop() cancelled the readiness future from its own
-                # cleanup; the caller never cancelled anything. Surface the
-                # typed outcome instead of a bare CancelledError, which a
-                # structured supervisor would read as cancellation of the
-                # caller's own scope (M-2).
+                # This startup's own readiness future was cancelled by
+                # stop()'s cleanup; the caller never cancelled anything.
+                # The shared stop-requested flag cannot identify the
+                # interruption — a later start() resets it before this
+                # task resumes — so the cancelled future is the record.
+                # Surface the typed outcome instead of a bare
+                # CancelledError, which a structured supervisor would read
+                # as cancellation of the caller's own scope (M-2).
                 raise AdapterSendError(STOPPED_BEFORE_READY_WORDING) from None
             raise
         except BaseException:

@@ -120,6 +120,29 @@ async def test_start_reaches_active_and_reports_healthy():
     assert await session.health() == "unknown"
 
 
+async def test_stop_reports_to_the_startup_it_interrupted_not_a_later_start():
+    """A stop attributes its interruption to the startup it cancelled.
+
+    stop() retires startup A; the caller may start B before A's task
+    resumes. B resets the shared stop-requested flag, so A must identify
+    the interruption through its own cancelled readiness future and
+    surface the stopped record — never a bare CancelledError the caller
+    of A never sent.
+    """
+    factory = Factory(open_delay=30.0)
+    session = make_session(factory)
+    first = asyncio.create_task(session.start())
+    await eventually(lambda: session._phase is _SessionPhase.STARTING)
+    await session.stop(timeout=0.5)
+    second = asyncio.create_task(session.start())
+    await eventually(lambda: session._phase is _SessionPhase.STARTING)
+    with pytest.raises(AdapterSendError, match="stopped before readiness"):
+        await first
+    assert factory.connections[0].close_count == 1
+    await session.stop()
+    assert session._phase is _SessionPhase.STOPPED
+
+
 async def test_second_concurrent_start_is_refused():
     entered = asyncio.Event()
     release = asyncio.Event()
