@@ -1014,7 +1014,10 @@ async def test_stop_during_start_retires_bounded_and_clean(tls_paths):
             started = loop.time()
             await built.adapter.stop(5.0)
             assert loop.time() - started < 5.0
-            with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            # The stop is the adapter's own typed outcome: a leaked
+            # CancelledError from the parked startup must not satisfy
+            # this assertion, and neither may an unrelated runtime error.
+            with pytest.raises(RuntimeError, match="interrupted by a stop"):
                 await asyncio.wait_for(asyncio.shield(task), 5.0)
             assert task.done()
             assert built.adapter._session is None
