@@ -337,6 +337,7 @@ class _MedreClient(pydle.Client):
         self._raw_tasks.add(task)
         try:
             try:
+                await self._medre._record_own_join_from_raw(message)
                 await self._medre._on_raw_message(message)
             except Exception as exc:
                 logger.warning(
@@ -1160,9 +1161,36 @@ class IrcClient:
             except pydle.AlreadyInChannel:
                 self._on_own_join(channel)
 
+    async def _record_own_join_from_raw(self, message: object) -> None:
+        """Record the bot's own JOIN before the SDK dispatch can suspend.
+
+        pydle's JOIN handler awaits its ancillary MODE write before it
+        calls :meth:`on_join`; under transport backpressure a channel
+        PRIVMSG dispatched while that write is suspended would be dropped
+        as unjoined. The raw layer records the authoritative membership
+        first; :meth:`_on_own_join` is idempotent, so the later SDK
+        callback adds nothing.
+        """
+        if self._closed or self._failure is not None:
+            return
+        if getattr(message, "command", None) != "JOIN":
+            return
+        params = getattr(message, "params", None) or ()
+        if not params:
+            return
+        nick, _, _ = _split_source(getattr(message, "source", "") or "")
+        if nick is None or not self._client.nickname:
+            return
+        if channel_key(nick) != channel_key(self._client.nickname):
+            return
+        for channel in params[0].split(","):
+            self._on_own_join(channel)
+
     def _on_own_join(self, channel: str) -> None:
         key = channel_key(channel)
         if self._closed or self._failure is not None or key not in self._allowed_keys:
+            return
+        if key in self._joined:
             return
         self._joined.add(key)
         self._refused.discard(key)

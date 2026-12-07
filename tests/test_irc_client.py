@@ -1133,6 +1133,49 @@ async def test_ping_timeout_surfaces_closure(tls_paths):
 # ---------------------------------------------------------------------------
 
 
+async def test_own_join_membership_is_recorded_before_sdk_dispatch(
+    server, tls_paths
+):
+    """Channel lines dispatched during the SDK's post-JOIN MODE write arrive.
+
+    pydle's JOIN handler awaits its own ancillary MODE write before it
+    calls on_join; under transport backpressure a channel PRIVMSG
+    dispatched while that write is suspended would be dropped as
+    unjoined. The raw layer records the authoritative membership before
+    the SDK dispatch, so the line is admitted.
+    """
+    connection, recorder = make_connection(server, tls_paths)
+    await connection.open()
+    assert connection.ready is True
+    mode_gate = asyncio.Event()
+    attempted: list[bytes] = []
+    original_send = connection._client.connection.send
+
+    async def gated_send(data):
+        if isinstance(data, bytes) and data.startswith(b"MODE"):
+            attempted.append(data)
+            await mode_gate.wait()
+        return await original_send(data)
+
+    connection._client.connection.send = gated_send
+    try:
+        await server.kick("#medre", reason="bounce")
+        await wait_until(lambda: bool(attempted), timeout=4.0)
+        # The rejoin JOIN is back and its MODE write is suspended: a line
+        # dispatched in this window must still be admitted.
+        await server.send_privmsg("#medre", "river", "during mode write")
+        await wait_until(lambda: recorder.lines, timeout=4.0)
+        assert recorder.lines[-1].text == "during mode write"
+    finally:
+        mode_gate.set()
+        connection._client.connection.send = original_send
+        await wait_until(
+            lambda: connection._client.in_channel("#medre"), timeout=4.0
+        )
+        await connection.close()
+        await assert_no_leftover_tasks(server)
+
+
 async def test_kick_rejoins_once_then_refusal_degrades(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
