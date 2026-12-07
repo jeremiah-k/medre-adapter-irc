@@ -20,7 +20,7 @@ from irc_helpers import (
     openssl_available,
     wait_until,
 )
-from medre.core.contracts import AdapterSendError
+from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
 from medre.adapters.irc.config import IrcConfig
 
@@ -1174,6 +1174,51 @@ async def test_own_join_membership_is_recorded_before_sdk_dispatch(
         )
         await connection.close()
         await assert_no_leftover_tasks(server)
+
+
+async def test_permanent_open_failure_surfaces_before_cleanup_waits(tls_paths):
+    """The typed refusal travels before the close path finishes.
+
+    A refused final configured channel fails the open permanently while
+    the connection is registered, so the close path still attempts QUIT.
+    open() must raise the recorded AdapterPermanentError without waiting
+    for that cleanup (QUIT grace, read-loop and socket graces), so the
+    session reads the refusal inside its own deadline instead of a
+    timeout. Cleanup itself still completes.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        refused_channels={"#medre": "473"},
+        require_sasl=False,
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        quit_gate = asyncio.Event()
+        open_task = asyncio.ensure_future(connection.open())
+        await wait_until(
+            lambda: getattr(connection._client, "connection", None) is not None,
+            timeout=4.0,
+        )
+        original_send = connection._client.connection.send
+
+        async def hanging_quit_send(data):
+            if isinstance(data, bytes) and data.startswith(b"QUIT"):
+                await quit_gate.wait()
+            return await original_send(data)
+
+        connection._client.connection.send = hanging_quit_send
+        try:
+            with pytest.raises(AdapterPermanentError, match="refused all"):
+                await asyncio.wait_for(asyncio.shield(open_task), 0.5)
+        finally:
+            quit_gate.set()
+            connection._client.connection.send = original_send
+        assert connection.failed is True
+        await asyncio.wait_for(connection.wait_closed(), 5.0)
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
 
 
 async def test_kick_rejoins_once_then_refusal_degrades(server, tls_paths):

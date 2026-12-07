@@ -843,6 +843,13 @@ class IrcClient:
             await self._abort_open(detail, transient=True)
             raise AdapterSendError(detail) from None
         except AdapterSendError:
+            if self.failed:
+                # The typed refusal is already recorded; the session must
+                # read it inside its own startup deadline, so the error
+                # travels while cleanup continues in a tracked background
+                # task (the connection stays owned until close() finishes).
+                self._spawn(self.close())
+                raise
             await self.close()
             raise
         finally:
