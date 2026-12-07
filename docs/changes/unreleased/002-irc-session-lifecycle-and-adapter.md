@@ -8,7 +8,10 @@
   counts every replacement in `reconnects`; a permanent authentication or
   TLS-identity failure is terminal — no replacement, health `failed`, and
   start raises the operator-facing reason. Partial membership is degraded;
-  sends require all configured channels joined. Failed startup has a
+  sends require the destination channel to be joined, so one refused or
+  kicked channel never blocks delivery to the channels still joined, and
+  health stays degraded until every configured channel is joined again.
+  Failed startup has a
   separate five-second cleanup allowance and retains unfinished cleanup.
 - Keep the wire free of admission backpressure: channel lines enter a
   bounded queue sized by `inbound_queue_size`; overflow drops with a
@@ -20,9 +23,11 @@
   byte budget before any write, waits at most `send_timeout_seconds` for a
   pace slot, and fails transiently without writing when no slot appears.
 - Report honest send evidence: a uniquely correlated echo containing a `msgid` upgrades the handoff
-  to `remote_service` with the echo `msgid`; a missing echo stays
-  `local_transport` with the note that recipient delivery is unconfirmed,
-  never an invented failure.
+  to `remote_service` with the echo `msgid`; while the connection stays
+  live, a missing echo stays `local_transport` with the note that
+  recipient delivery is unconfirmed, never an invented failure. A socket
+  loss before any correlated echo reports a transient failure instead, so
+  core retries a line the server may have missed.
 - Stop within a deadline, in a fixed order: validate the budget, cancel the
   reconnect runner and ingress worker, await the owned native close, drain
   the queue counting unadmitted lines. Cleanup that cannot finish inside
