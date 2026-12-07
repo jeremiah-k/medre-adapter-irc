@@ -71,6 +71,78 @@ def test_workflow_carries_the_family_ci_contract():
     assert trunk_gate_steps >= 1
 
 
+def test_workflow_leaks_no_medre_namespaced_env_into_cli_commands():
+    """The released-core step's test gate stays out of MEDRE's env hygiene.
+
+    A test-only switch must be scoped to the pytest invocation that reads
+    it and must live outside the ``MEDRE_`` namespace: medre 0.3.2 refuses
+    any unknown ``MEDRE_*`` transport-style variable in the environment
+    ("Unsupported transport env variable(s) detected"), so exporting one
+    from the step makes the downstream `medre config check` and
+    `medre routes plan` exits 2 and the step's own grep assertions fail.
+    """
+    workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            for name in step.get("env", {}):
+                assert not name.startswith("MEDRE_"), (step.get("name"), name)
+    released_core = next(
+        step
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("name") == "Qualify released-core routes and example configuration"
+    )
+    run = released_core["run"]
+    # The hard-fail gate travels with the pytest command, not the step.
+    assert (
+        "IRC_ROUTE_LANE_REQUIRED=1 python -m pytest tests/test_irc_runtime_route.py"
+        in run
+    )
+    # The example-config checks still run and still assert both route legs.
+    assert "medre config check --config examples/matrix-irc.yaml" in run
+    assert "medre routes plan --config examples/matrix-irc.yaml" in run
+    assert run.count("grep -F") == 2
+
+
+def test_workflow_gives_the_example_check_a_throwaway_credential():
+    """The example-config check runs against a runtime-generated sidecar.
+
+    The example config carries no Matrix token, and released core 0.3.2
+    fills an empty access_token from the credentials sidecar
+    ``$XDG_CONFIG_HOME/medre/credentials/matrix.json`` during validation —
+    before environment overrides apply — so on a runner with a clean HOME
+    (or a developer with a real sidecar) the check either fails with
+    "access_token must be non-empty" or silently validates against the
+    developer's own credentials. The step must create a throwaway store
+    under ``$RUNNER_TEMP`` with a runtime-generated token and point
+    ``XDG_CONFIG_HOME`` at it before ``medre config check`` runs, and must
+    never commit a token literal (checkov keeps the workflow clean).
+    """
+    workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
+    released_core = next(
+        step
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("name") == "Qualify released-core routes and example configuration"
+    )
+    run = released_core["run"]
+    config_check_at = run.index("medre config check")
+    # The throwaway store is prepared BEFORE the check runs.
+    assert 'mkdir -p "$XDG_CONFIG_HOME/medre/credentials"' in run
+    assert "export XDG_CONFIG_HOME=" in run
+    assert run.index("export XDG_CONFIG_HOME=") < config_check_at
+    assert run.index("export XDG_CONFIG_HOME=") < run.index("mkdir -p")
+    # The token is generated at run time, never committed as a literal.
+    assert "secrets.token_hex" in run
+    assert "syt_" in run  # the generated prefix, in the generator expression
+    assert run.count("syt_") == 1  # no committed token beyond the prefix
+    assert "ACCESS_TOKEN=" not in run  # no placeholder env either
+    # The sidecar lives under $RUNNER_TEMP, never a developer store.
+    assert 'XDG_CONFIG_HOME="$RUNNER_TEMP/' in run
+    # The step-level env stays empty (no MEDRE_* namespace, no secrets).
+    assert released_core.get("env", {}) == {}
+
+
 def test_core_dependency_updates_do_not_raise_an_in_range_floor() -> None:
     root = Path(__file__).resolve().parents[1]
     config = json.loads((root / "renovate.json").read_text(encoding="utf-8"))

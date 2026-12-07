@@ -1,18 +1,10 @@
 # Development
 
-## Phase gate before adapter code
+## Scope and qualification
 
-This repository stays a seed until the IRC contract qualifies:
-
-- pydle 1.2.0 installs from wheels with resolved Python support and the
-  required IRC client methods (TLS, SASL PLAIN and SASL EXTERNAL,
-  capability negotiation, plain-text channel messages),
-- one bidirectional plain-text route is proven in explicitly allowed
-  channels on one network, and
-- qualification runs through released MEDRE, not a local overlay alone.
-
-Attachments, files, edits, reactions, CTCP, and history catch-up stay
-deferred until the channel path is green.
+The adapter supports authenticated TLS channel text. The released-wheel
+qualification owns the pydle boundary; attachments, private messages, CTCP
+and history catch-up remain out of scope.
 
 ## Quality gate
 
@@ -26,24 +18,45 @@ Use the committed launcher for formatting and linting:
 CI runs the same all-file check. Run `.trunk/trunk upgrade` only for an
 intentional toolchain refresh; inspect the pin changes, then rerun both
 checks. Tool versions are owned by `.trunk/trunk.yaml`; Python policy
-will be owned by `pyproject.toml` once the package exists. Renovate
+is owned by `pyproject.toml`. Renovate
 tracks the inline upstream-source annotations on external pins;
 preserve them when editing. Local `.zcode/`, `.core/`, reports and
 caches stay out of Git.
 
-## When adapter code arrives
+## Released-wheel tests
 
-Adapter tests run against a MEDRE source checkout and its locked uv
-development environment, like the other adapters in this family:
+Use a clean environment for each supported interpreter (3.11–3.15).
+Build and install without the SDK first, then qualify the pinned SDK:
 
 ```bash
-uv sync --project ../medre --locked --extra dev
-uv run --project ../medre --no-sync medre dev sync --project ../medre --no-sdk irc --editable irc=.
-uv run --project ../medre --no-sync medre dev test --project ../medre --editable irc=. irc -- -q
+python -m pip wheel --no-deps --wheel-dir dist .
+python -m pip install 'medre==0.3.2' 'pytest==9.2.0' 'pytest-asyncio==1.5.0' 'pytest-timeout==2.4.0'
+python -m pip install --no-deps dist/*.whl
+python -m pytest -m 'not sdk'
+python -m pip install 'pydle[sasl]==1.2.0' dist/*.whl
+python -m pip check
+openssl version
+python -m pytest -m sdk
 ```
 
-Adjust `../medre` to the core checkout location. Select native SDK,
-service, soak and hardware tiers explicitly; a local default run is not
-service qualification. Every runtime change includes its specification,
-schema and test updates in the same change; PR descriptions carry
-behavior, compatibility, validation and release impact.
+On Python 3.13, additionally install `medre-adapter-matrix==0.3.0` with
+`medre==0.3.2`, set `IRC_ROUTE_LANE_REQUIRED=1` for the pytest command
+only, and run `python -m pytest tests/test_irc_runtime_route.py`. This
+exercises both route legs and SQLite restart admission. Check the example
+with `medre config check --config examples/matrix-irc.yaml` and
+`medre routes plan --config examples/matrix-irc.yaml`; run them without
+`MEDRE_*` variables in the environment, which medre refuses outright. The
+example carries no Matrix token, and released core fills an empty
+`access_token` from `$XDG_CONFIG_HOME/medre/credentials/matrix.json`
+during validation — before environment overrides apply — so run the two
+example checks with `XDG_CONFIG_HOME` pointing at a throwaway store whose
+sidecar carries a generated token, exactly as the CI step does. A clean
+`HOME` or an empty `XDG_CONFIG_HOME` leaves no sidecar to fill the token,
+and released core refuses the empty result, so only the throwaway-sidecar
+procedure passes; anything else either fails the check or silently runs
+it against your own Matrix credential store.
+
+Before release, qualify both directions against a real TLS IRC service
+with an independent recipient, including the negotiated echo contract,
+reconnect, shutdown, and support-bundle redaction. Record actual tested
+versions and evidence; SDK-free tests are not service qualification.
