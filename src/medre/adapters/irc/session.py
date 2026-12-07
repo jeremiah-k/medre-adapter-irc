@@ -378,13 +378,17 @@ class IrcSession:
                 return
             except Exception:
                 self._set_state("degraded")
+                # _backoff_delay is the delay this rotation will request;
+                # naming it keeps the record verifiable against the sleep.
                 if lost:
                     _logger.warning(
-                        "IRC connection lost; reconnecting at a bounded rate"
+                        "IRC connection lost; reconnecting in %g s",
+                        self._backoff_delay,
                     )
                 else:
                     _logger.warning(
-                        "IRC connection failed; reconnecting at a bounded rate"
+                        "IRC connection failed; reconnecting in %g s",
+                        self._backoff_delay,
                     )
             finally:
                 if connection is not None:
@@ -419,7 +423,7 @@ class IrcSession:
                 # DEBUG naming what happens next. open()-failure paths
                 # keep their own wordings above; a stop-time loss returns
                 # earlier and leaves the record to the stop.
-                _logger.warning("IRC connection lost; reconnecting in %.1f s", delay)
+                _logger.warning("IRC connection lost; reconnecting in %g s", delay)
             await asyncio.sleep(delay)
 
     async def _close_connection(self, connection: _SessionConnection) -> None:

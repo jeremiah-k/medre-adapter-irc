@@ -236,7 +236,7 @@ async def test_connection_loss_replaces_connection_with_bounded_backoff():
     await session.stop()
 
 
-async def test_backoff_doubles_and_clamps_at_the_maximum():
+async def test_backoff_doubles_and_clamps_at_the_maximum(caplog):
     # k counts consecutive reconnection attempts that never reached
     # registered-and-joined; a successful open resets k, so doubling is
     # proven against a network that accepts the first registration and
@@ -258,12 +258,21 @@ async def test_backoff_doubles_and_clamps_at_the_maximum():
     closes = log_times(log, "close_end")
     first_gap = starts[1] - closes[0]  # base delay: 0.05
     second_gap = starts[2] - closes[1]  # doubled: 0.10
-    third_gap = starts[3] - closes[2]  # 0.20 clamped to 0.10
+    third_gap = starts[3] - closes[2]  # clamped: no overshoot past 0.10
+    # Wall-clock gaps only bound from below: loop lateness can inflate
+    # any measured gap. The requested delays below are the proof.
     assert first_gap >= 0.05
     assert second_gap >= 0.10
-    assert (
-        0.10 <= third_gap < 0.20
-    ), "the fourth slot must clamp to the maximum, with no overshoot"
+    assert third_gap >= 0.10
+    requested = [
+        float(match)
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        for match in __import__("re").findall(
+            r"reconnecting in (\S+) s", record.getMessage()
+        )
+    ]
+    assert requested[:3] == [0.05, 0.1, 0.1], requested
     assert session.reconnects >= 3
     await session.stop()
 
