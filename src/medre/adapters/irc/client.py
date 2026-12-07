@@ -526,6 +526,10 @@ class _MedreClient(pydle.Client):
                 name.upper() == "CASEMAPPING"
                 and value.lower() not in _SUPPORTED_CASEMAPPINGS
             ):
+                # The refusal text travels to startup_reason(); the same
+                # server-side echo that could carry a credential into the
+                # log must not carry it into the operator-facing reason.
+                value = self._medre._sanitize(value)
                 wording = (
                     f"IRC network advertises unsupported CASEMAPPING={value}; "
                     "this adapter supports RFC1459 or ASCII case mapping"

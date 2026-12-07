@@ -1857,6 +1857,32 @@ async def test_isupport_items_are_iterated_exactly_as_pydle_does(server, tls_pat
     assert "CASEMAPPING" not in connection._client._isupport
 
 
+async def test_unsupported_casemapping_value_is_redacted_in_the_reason(tls_paths):
+    """A credential echoed in CASEMAPPING never reaches the startup reason.
+
+    The refusal redacts the log record; the AdapterPermanentError text
+    travels to startup_reason() verbatim, so a server advertising a
+    CASEMAPPING value built from the operator's SASL password must not
+    expose it there either.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        isupport_lines=["CASEMAPPING=secret NETWORK=FakeNet"],
+        require_sasl=False,
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        with pytest.raises(Exception, match="CASEMAPPING") as excinfo:
+            await connection.open()
+        assert excinfo.type.__name__ == "AdapterPermanentError"
+        assert "secret" not in str(excinfo.value)
+        assert "[redacted]" in str(excinfo.value)
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
 async def test_isupport_unsupported_casemapping_refused_with_supported_set(
     server, tls_paths
 ):
