@@ -230,8 +230,12 @@ async def test_route_message_each_way_through_the_runtime(server, tls_paths):
         await server.send_privmsg(CHANNEL, "river", "hello from irc")
         await wait_until(lambda: len(mx.delivered_payloads) >= 1, timeout=10.0)
         delivered = mx.delivered_payloads[0]
-        assert "hello from irc" in str(delivered)
-        print("IRC TO MATRIX PAYLOAD:", delivered, flush=True)
+        rendered = str(delivered.payload)
+        # A body-only check would pass even if rendering dropped the relay
+        # attribution: require the sender to survive in the payload too.
+        assert "hello from irc" in rendered
+        assert "river" in rendered, rendered
+        print("IRC TO MATRIX PAYLOAD:", rendered, flush=True)
         # Exactly one admission crossed the durable seam for that line.
         assert len(mx.delivered_payloads) == 1
     finally:
