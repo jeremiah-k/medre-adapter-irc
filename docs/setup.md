@@ -112,7 +112,11 @@ the SASL password and certificate key paths — the password must not appear.
   per-write correlation.
 - A kicked or refused join of one configured channel is retried at a
   bounded rate (the reconnect backoff floor and cap) for as long as the
-  connection lives. Delivery stays per destination while that happens:
+  connection lives. The exception is startup itself: if the server
+  refuses every configured channel before registration completes, the
+  adapter fails the open with `IRC server refused all configured channel
+  joins` instead of entering the degraded retry state. Delivery stays per
+  destination while the retry loop runs:
   channels that are still joined keep relaying, deliveries aimed at the
   unjoined channel are refused transiently, and health reads `degraded`
   until every configured channel is joined again. The bridge is never
