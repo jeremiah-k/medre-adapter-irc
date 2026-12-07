@@ -196,17 +196,26 @@ class IrcSession:
         self._ready = ready
         self._worker = asyncio.create_task(self._consume(), name="irc-ingress")
         self._runner = asyncio.create_task(self._run(), name="irc-reconnect")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.connect_timeout_seconds
         try:
-            await asyncio.wait_for(
-                asyncio.shield(ready), self.config.connect_timeout_seconds
-            )
-            if (
-                self._ready is not ready
-                or not self._starting()
-                or self._connection is None
-                or not self._connection.ready
-            ):
-                raise AdapterSendError(STOPPED_BEFORE_READY_WORDING)
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                await asyncio.wait_for(asyncio.shield(ready), remaining)
+                if self._ready is not ready or not self._starting():
+                    # The startup was retired (a stop, or a newer startup
+                    # owns the session): report the stop, never a loss.
+                    raise AdapterSendError(STOPPED_BEFORE_READY_WORDING)
+                if self._connection is not None and self._connection.ready:
+                    break
+                # Readiness resolved for a connection that died before
+                # startup could observe it: the runner owns replacement,
+                # so wait for the next readiness signal inside the same
+                # startup budget instead of reporting an operator stop.
+                ready = loop.create_future()
+                self._ready = ready
             self._transition(_SessionPhase.ACTIVE)
         except TimeoutError:
             try:

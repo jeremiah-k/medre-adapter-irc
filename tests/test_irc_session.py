@@ -48,6 +48,65 @@ def log_times(log, name):
 # ---------------------------------------------------------------------------
 
 
+class DiesAfterReadiness(Factory):
+    """Factory whose first connection dies as readiness is signalled.
+
+    The death callback is queued ahead of start()'s waiter, reproducing
+    the reader-task ordering of a real socket loss: readiness resolves
+    for a connection that is already gone by the time start() checks it.
+    Every replacement connection fails to open immediately.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._first: "FakeConnection | None" = None
+
+    def __call__(self, config, enqueue):
+        from irc_session_helpers import FakeConnection
+
+        if self._first is None:
+
+            class LossAtReadiness(FakeConnection):
+                async def wait_closed(self):
+                    # Queue the loss during the runner's own step, behind
+                    # the readiness signal: start()'s waiter and the loss
+                    # then run in the reader-task ordering of a real
+                    # socket that dies as readiness is signalled.
+                    asyncio.get_running_loop().call_soon(self.closed.set)
+                    await self.closed.wait()
+
+            connection = LossAtReadiness(config, enqueue)
+            self._first = connection
+        else:
+            connection = FakeConnection(config, enqueue, open_error=self.kwargs.get("open_error"))
+        self.connections.append(connection)
+        return connection
+
+
+async def test_startup_socket_loss_waits_out_replacement_as_transient():
+    """A loss at readiness is transport failure, never an operator stop.
+
+    The connection can die between the runner's readiness signal and
+    start()'s own check. Nobody called stop(), so start() waits for the
+    replacement inside the startup budget and surfaces the transient
+    timeout wording — never the stopped-before-readiness record — while
+    the session keeps owning its own recovery.
+    """
+    factory = DiesAfterReadiness(open_error=AdapterSendError("refused"))
+    config = make_config(
+        connect_timeout_seconds=0.5,
+        reconnect_delay_seconds=0.02,
+        reconnect_max_delay_seconds=0.05,
+    )
+    session = make_session(factory, config)
+    task = asyncio.create_task(session.start())
+    with pytest.raises(AdapterSendError, match="Timed out waiting for IRC registration"):
+        await asyncio.wait_for(task, 5.0)
+    assert factory._first.close_count == 1  # the dead connection was retired
+    await session.stop()
+    assert session._phase is _SessionPhase.STOPPED
+
+
 async def test_start_reaches_active_and_reports_healthy():
     factory = Factory()
     session = make_session(factory)
