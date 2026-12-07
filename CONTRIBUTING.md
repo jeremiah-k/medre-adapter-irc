@@ -49,10 +49,12 @@ with `medre config check --config examples/matrix-irc.yaml` and
 example carries no Matrix token, and released core fills an empty
 `access_token` from `$XDG_CONFIG_HOME/medre/credentials/matrix.json`
 during validation — before environment overrides apply — so run the two
-example checks with a clean `HOME` (or `XDG_CONFIG_HOME` pointing at an
-empty directory, or a throwaway sidecar with a generated token, exactly
-as the CI step does). Otherwise they pass silently against your own
-Matrix credentials sidecar.
+example checks with `XDG_CONFIG_HOME` pointing at a throwaway store whose
+sidecar carries a generated token, exactly as the CI step does. A clean
+`HOME` or an empty `XDG_CONFIG_HOME` leaves no sidecar to fill the token,
+and released core refuses the empty result, so only the throwaway-sidecar
+procedure passes; anything else either fails the check or silently runs
+it against your own Matrix credential store.
 
 Before release, qualify both directions against a real TLS IRC service
 with an independent recipient, including the negotiated echo contract,
