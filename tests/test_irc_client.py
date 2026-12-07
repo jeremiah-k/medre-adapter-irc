@@ -968,7 +968,10 @@ async def test_sync_receive_callback_is_supported(server, tls_paths, caplog):
     failures = [
         record
         for record in caplog.records
-        if record.levelno >= logging.ERROR
+        # The processing failure is logged at WARNING; filtering at ERROR
+        # would let an unawaited sync callback pass this assertion
+        # vacuously, because the callback already appended its line.
+        if record.levelno >= logging.WARNING
         and "Failed to process inbound IRC line" in record.getMessage()
     ]
     assert failures == []
