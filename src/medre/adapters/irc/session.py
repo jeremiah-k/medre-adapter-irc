@@ -231,11 +231,7 @@ class IrcSession:
             except Exception:
                 _logger.warning("IRC startup cleanup retains unfinished native work")
             current = asyncio.current_task()
-            if (
-                current is not None
-                and current.cancelling() == 0
-                and ready.cancelled()
-            ):
+            if current is not None and current.cancelling() == 0 and ready.cancelled():
                 # This startup's own readiness future was cancelled by
                 # stop()'s cleanup; the caller never cancelled anything.
                 # The shared stop-requested flag cannot identify the

@@ -112,15 +112,15 @@ the SASL password and certificate key paths — the password must not appear.
   per-write correlation.
 - A kicked or refused join of one configured channel is retried at a
   bounded rate (the reconnect backoff floor and cap) for as long as the
-  connection lives. The exception is startup itself: if the server
-  refuses every configured channel before registration completes, the
-  adapter fails the open with `IRC server refused all configured channel
-  joins` instead of entering the degraded retry state. Delivery stays per
-  destination while the retry loop runs:
-  channels that are still joined keep relaying, deliveries aimed at the
-  unjoined channel are refused transiently, and health reads `degraded`
-  until every configured channel is joined again. The bridge is never
-  wedged by a single refused join.
+  connection lives. Startup is the exception: when the server refuses
+  every configured channel before registration completes, the adapter
+  fails the open permanently with the `refused all configured channel
+joins` reason instead of entering the degraded retry state. Delivery
+  stays per destination while the retry loop runs: channels that are
+  still joined keep relaying, deliveries aimed at the unjoined channel
+  are refused transiently, and health reads `degraded` until every
+  configured channel is joined again. The bridge is never wedged by a
+  single refused join.
 - pydle applies the IRCv3 tag unescape table in tag order; values crafted
   with overlapping escapes can decode differently from strict
   implementations (upstream behaviour; the bridge never re-unescapes

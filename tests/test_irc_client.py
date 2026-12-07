@@ -811,7 +811,9 @@ async def test_matched_echo_without_msgid_confirms_local_handoff(server, tls_pat
         pending = connection._pending_echoes[0]
         assert pending.token, "the write carried the correlation tag"
         # A matched echo without a msgid resolves the wait ...
-        connection._resolve_pending_echo(pending.channel_key, pending.text, None, pending.token)
+        connection._resolve_pending_echo(
+            pending.channel_key, pending.text, None, pending.token
+        )
         await wait_until(lambda: pending.future.done(), timeout=4.0)
         # ... and a socket loss signalled afterwards must not turn the
         # delivered line into a retryable failure.
@@ -1222,9 +1224,7 @@ async def test_ping_timeout_surfaces_closure(tls_paths):
 # ---------------------------------------------------------------------------
 
 
-async def test_own_join_membership_is_recorded_before_sdk_dispatch(
-    server, tls_paths
-):
+async def test_own_join_membership_is_recorded_before_sdk_dispatch(server, tls_paths):
     """Channel lines dispatched during the SDK's post-JOIN MODE write arrive.
 
     pydle's JOIN handler awaits its own ancillary MODE write before it
@@ -1258,9 +1258,7 @@ async def test_own_join_membership_is_recorded_before_sdk_dispatch(
     finally:
         mode_gate.set()
         connection._client.connection.send = original_send
-        await wait_until(
-            lambda: connection._client.in_channel("#medre"), timeout=4.0
-        )
+        await wait_until(lambda: connection._client.in_channel("#medre"), timeout=4.0)
         await connection.close()
         await assert_no_leftover_tasks(server)
 

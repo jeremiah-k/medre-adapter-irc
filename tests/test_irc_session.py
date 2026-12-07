@@ -9,7 +9,7 @@ import asyncio
 import logging
 
 import pytest
-from irc_session_helpers import Factory, eventually, make_config
+from irc_session_helpers import Factory, FakeConnection, eventually, make_config
 from medre.core.contracts.adapter import AdapterPermanentError, AdapterSendError
 
 from medre.adapters.irc.protocols import InboundLine, OutboundLine
@@ -59,11 +59,9 @@ class DiesAfterReadiness(Factory):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._first: "FakeConnection | None" = None
+        self._first: FakeConnection | None = None
 
     def __call__(self, config, enqueue):
-        from irc_session_helpers import FakeConnection
-
         if self._first is None:
 
             class LossAtReadiness(FakeConnection):
@@ -78,7 +76,9 @@ class DiesAfterReadiness(Factory):
             connection = LossAtReadiness(config, enqueue)
             self._first = connection
         else:
-            connection = FakeConnection(config, enqueue, open_error=self.kwargs.get("open_error"))
+            connection = FakeConnection(
+                config, enqueue, open_error=self.kwargs.get("open_error")
+            )
         self.connections.append(connection)
         return connection
 
@@ -100,7 +100,9 @@ async def test_startup_socket_loss_waits_out_replacement_as_transient():
     )
     session = make_session(factory, config)
     task = asyncio.create_task(session.start())
-    with pytest.raises(AdapterSendError, match="Timed out waiting for IRC registration"):
+    with pytest.raises(
+        AdapterSendError, match="Timed out waiting for IRC registration"
+    ):
         await asyncio.wait_for(task, 5.0)
     assert factory._first.close_count == 1  # the dead connection was retired
     await session.stop()
@@ -138,6 +140,7 @@ async def test_stop_reports_to_the_startup_it_interrupted_not_a_later_start():
     await eventually(lambda: session._phase is _SessionPhase.STARTING)
     with pytest.raises(AdapterSendError, match="stopped before readiness"):
         await first
+    assert not second.done()  # the later startup still owns the session
     assert factory.connections[0].close_count == 1
     await session.stop()
     assert session._phase is _SessionPhase.STOPPED

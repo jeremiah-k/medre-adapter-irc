@@ -415,9 +415,7 @@ class _MedreClient(pydle.Client):
                 return
             self._medre._sasl_retry_requested = True
             others = [
-                item
-                for item in items
-                if item.lstrip("-~=").split("=", 1)[0] != "sasl"
+                item for item in items if item.lstrip("-~=").split("=", 1)[0] != "sasl"
             ]
             if others:
                 await super().on_raw_cap_nak([" ".join(others)])
