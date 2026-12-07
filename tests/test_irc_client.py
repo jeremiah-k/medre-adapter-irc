@@ -1478,6 +1478,42 @@ async def test_read_task_dead_with_exception_closes_cleanly(server, tls_paths, c
     await assert_no_leftover_tasks(server)
 
 
+async def test_join_before_registration_is_refused_by_the_fake(tls_paths):
+    """The fake never grants membership before registration completes.
+
+    A client that sends JOIN before SASL and CAP END complete must receive
+    451 and no membership, so a client that skips authentication cannot
+    satisfy healthy-state assertions through the fake.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        require_sasl=True,
+        sasl_username="bridge",
+        sasl_password="secret",
+    )
+    try:
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1",
+            instance.port,
+            ssl=client_tls_context_factory(tls_paths[0])(),
+        )
+        try:
+            writer.write(b"JOIN #medre\r\n")
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), 4.0)
+            assert line.startswith(b":fake 451"), line
+            assert instance.join_attempts.get("#medre") is None
+        finally:
+            writer.write(b"QUIT\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
 async def test_quit_write_failure_during_close_still_completes(tls_paths, caplog):
     """A QUIT write that fails with an OSError is still a bounded close.
 

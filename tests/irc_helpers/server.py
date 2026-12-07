@@ -514,6 +514,15 @@ class FakeIrcServer:
     async def _join(self, connection: _ConnectionState, channel: str) -> None:
         if not channel:
             return
+        if not connection.registered:
+            # Real ircds refuse pre-registration JOINs; granting membership
+            # here would let a client that skipped authentication satisfy
+            # healthy-state assertions without proving it waited.
+            self._send(
+                connection,
+                f":fake 451 {connection.nick or '*'} :You have not registered",
+            )
+            return
         self.join_attempts[channel] = self.join_attempts.get(channel, 0) + 1
         nick = connection.nick or "anon"
         refusal = self.refused_channels.get(channel)
