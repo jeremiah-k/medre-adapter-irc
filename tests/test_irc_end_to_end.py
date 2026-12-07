@@ -76,10 +76,12 @@ def _load_client():
 class AdmissionSink:
     """``ctx.admit_inbound`` double mirroring core's durable dedup.
 
-    Records ``(event, provenance)`` and raises :class:`DuplicateEventError`
-    for an ``event_id`` it has already accepted, exactly like the real
-    durable ingress seam. ``entered`` counts admissions that started, so a
-    test can observe the in-flight line before stopping the stack.
+    Records ``(event, provenance)``, returns a created
+    :class:`AdmissionResult` and raises :class:`DuplicateEventError` for
+    an ``event_id`` it has already accepted — the two shapes core's
+    durable seam can answer with. ``entered`` counts admissions that
+    started, so a test can observe the in-flight line before stopping the
+    stack.
     """
 
     def __init__(self) -> None:
@@ -98,6 +100,14 @@ class AdmissionSink:
         self._seen.add(event.event_id)
         self.events.append(event)
         self.provenances.append(provenance)
+        from medre.core.ingress.types import AdmissionResult
+
+        return AdmissionResult(
+            event_id=event.event_id,
+            created=True,
+            provenance=provenance,
+            work_status="pending",
+        )
 
     async def wait(self, count: int, timeout: float = 4.0) -> None:
         await wait_until(lambda: len(self.events) >= count, timeout=timeout)

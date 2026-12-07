@@ -261,14 +261,52 @@ async def test_duplicate_admission_refusal_is_swallowed():
     context = instance.ctx
 
     async def refusing_admit(event, provenance, attachment=None):
+        from medre.core.ingress.types import AdmissionResult
+
         if admitted:
             raise DuplicateEventError("already admitted")
         admitted.append((event, provenance))
+        return AdmissionResult(
+            event_id=event.event_id,
+            created=True,
+            provenance=provenance,
+            work_status="pending",
+        )
 
     context.admit_inbound = refusing_admit
     await instance._admit_line(wire_line(text="first"))
     await instance._admit_line(wire_line(text="second"))
     assert len(admitted) == 1, "DuplicateEventError is swallowed, not raised"
+
+
+async def test_durable_duplicate_results_are_counted_in_diagnostics():
+    """Core reports a replay as a normal duplicate result, never an error.
+
+    Durable admission returns an AdmissionResult with ``created=False``
+    for an event whose identity is already stored; only a unit double
+    raises DuplicateEventError. The adapter counts that result as a
+    duplicate exactly like the refusal, so operators see the dedup
+    however it arrives.
+    """
+    from medre.core.ingress.types import AdmissionResult
+
+    instance, admitted = accepting_adapter()
+    context = instance.ctx
+
+    async def result_admit(event, provenance, attachment=None):
+        admitted.append((event, provenance))
+        return AdmissionResult(
+            event_id=event.event_id,
+            created=False,
+            provenance=provenance,
+            work_status="pending",
+        )
+
+    context.admit_inbound = result_admit
+    await instance._admit_line(wire_line(msgid="dup-result-1"))
+    await instance._admit_line(wire_line(msgid="dup-result-1"))
+    assert len(admitted) == 2  # core accepted both crossings
+    assert instance.diagnostics()["duplicate_inbound"] == 2
 
 
 async def test_own_action_and_foreign_channels_never_admit():

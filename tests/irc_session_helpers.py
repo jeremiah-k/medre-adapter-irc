@@ -54,19 +54,27 @@ def make_context(
 ):
     """Build ``(AdapterContext, admitted_events)`` with a recording sink.
 
-    Durable admission refuses a repeated canonical event_id with
-    ``DuplicateEventError``, replaying core's dedup behaviour.
+    Durable admission returns a created ``AdmissionResult`` and refuses a
+    repeated canonical event_id with ``DuplicateEventError``, replaying
+    the two shapes core's dedup can take.
     """
     admitted = admitted if admitted is not None else []
     seen: set[str] = set()
 
     async def admit(event, provenance, attachment=None):
         from medre.core.contracts import DuplicateEventError
+        from medre.core.ingress.types import AdmissionResult
 
         if event.event_id in seen:
             raise DuplicateEventError("already admitted")
         seen.add(event.event_id)
         admitted.append((event, provenance))
+        return AdmissionResult(
+            event_id=event.event_id,
+            created=True,
+            provenance=provenance,
+            work_status="pending",
+        )
 
     clock = (lambda: now) if now is not None else (lambda: NOW)
     ctx = AdapterContext(

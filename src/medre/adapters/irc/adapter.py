@@ -158,11 +158,18 @@ class IrcAdapter(AdapterContract):
         )
         provenance = "history" if self._is_stale_event(event) else "live"
         try:
-            await self.admit_inbound(event, provenance)
+            result = await self.admit_inbound(event, provenance)
         except DuplicateEventError:
             # A replayed line (same msgid or same synthetic identity across
             # a reconnect) was already admitted; the duplicate is dropped
             # and counted so an operator can see the dedup working (N-3).
+            self._duplicate_inbound += 1
+            return
+        if result.duplicate:
+            # Durable admission reports an already-known identity as a
+            # normal result (created=False), not as a refusal; count it
+            # the same way so the dedup evidence never depends on which
+            # shape the seam answers with.
             self._duplicate_inbound += 1
 
     def _configured_spelling(self, channel: str) -> str | None:
