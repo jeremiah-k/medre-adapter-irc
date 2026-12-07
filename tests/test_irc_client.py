@@ -439,6 +439,34 @@ async def test_sasl_cap_not_offered_is_permanent(tls_paths):
         await instance.stop()
 
 
+async def test_optional_capability_refusal_does_not_block_sasl(tls_paths):
+    """A NAK of a combined CAP REQ names every requested capability.
+
+    A server that accepts SASL but refuses one optional capability must
+    NAK the whole combined request, ``sasl`` included (IRCv3 capability
+    negotiation). The adapter re-requests SASL alone instead of reading
+    that NAK as a SASL refusal; only a refusal of SASL by itself is
+    permanent. The refused optional capability stays disabled and the
+    connection registers.
+    """
+    cert, key = tls_paths
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(cert, key),
+        nak_caps={"echo-message"},
+        require_sasl=False,
+    )
+    try:
+        connection, recorder = make_connection(instance, tls_paths)
+        await connection.open()
+        assert connection.ready is True
+        assert connection._client._capabilities.get("sasl") is True
+        assert connection._client._capabilities.get("echo-message") is False
+        await connection.close()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
 async def test_sasl_mechanism_mismatch_is_permanent(tls_paths):
     """K R7: the mismatch must fail fast, never stall registration."""
     cert, key = tls_paths

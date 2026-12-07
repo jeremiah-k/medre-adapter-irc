@@ -390,15 +390,34 @@ class _MedreClient(pydle.Client):
         await super().on_raw_cap_ls(params)
 
     async def on_raw_cap_nak(self, params):
+        """Re-request SASL alone when a combined CAP REQ is refused.
+
+        A server that refuses any capability of a combined ``CAP REQ``
+        NAKs the entire requested list (IRCv3 capability negotiation), so
+        a NAK carrying ``sasl`` cannot prove the server refused SASL
+        itself. The adapter settles the optional refusals through pydle,
+        then requests SASL alone; only a refusal of that single request
+        is the permanent no-SASL case. Optional capability refusals never
+        stop startup.
+        """
         assert self._medre is not None
-        names = {
-            item.lstrip("-~=").split("=", 1)[0]
-            for item in (params[0] if params else "").split()
-        }
+        items = (params[0] if params else "").split()
+        names = {item.lstrip("-~=").split("=", 1)[0] for item in items}
         if "sasl" in names and not self._medre._sasl_authenticated:
-            await self._medre._fail_open(
-                AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
-            )
+            if self._medre._sasl_retry_requested:
+                await self._medre._fail_open(
+                    AdapterPermanentError(_NO_SASL_WORDING), log=_NO_SASL_WORDING
+                )
+                return
+            self._medre._sasl_retry_requested = True
+            others = [
+                item
+                for item in items
+                if item.lstrip("-~=").split("=", 1)[0] != "sasl"
+            ]
+            if others:
+                await super().on_raw_cap_nak([" ".join(others)])
+            await self.rawmsg("CAP", "REQ", "sasl")
             return
         await super().on_raw_cap_nak(params)
 
@@ -674,6 +693,9 @@ class IrcClient:
         self._open_succeeded = False
         self._sasl_failure_seen = False
         self._sasl_authenticated = False
+        # A combined CAP REQ was NAKed and SASL alone has been re-requested
+        # (see on_raw_cap_nak); a second NAK then names SASL by itself.
+        self._sasl_retry_requested = False
         self._send_lock = asyncio.Lock()
         self._pending_echoes: list[_PendingEcho] = []
         self._joined: set[str] = set()
