@@ -1310,15 +1310,21 @@ async def test_permanent_open_failure_surfaces_before_cleanup_waits(tls_paths):
         await instance.stop()
 
 
-async def test_kick_rejoins_once_then_refusal_degrades(server, tls_paths):
+@pytest.mark.parametrize("refusal_numeric", ["473", "474"])
+async def test_kick_rejoins_once_then_refusal_degrades(
+    server, tls_paths, refusal_numeric
+):
+    """One bounded rejoin per kick; a refusal numeric (invite-only 473 or
+    ban 474) hands the channel to the bounded join retries."""
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
     assert connection.healthy is True
     await server.kick("#medre", reason="first")
     await wait_until(lambda: server.join_attempts.get("#medre") == 2, timeout=4)
     await wait_until(lambda: connection.healthy, timeout=4)
-    # Arm a refusal: the next (single) rejoin attempt must fail and stop.
-    server.refused_channels["#medre"] = "473"
+    # Arm the refusal numeric: the next (single) rejoin attempt must fail
+    # and hand the channel over to the bounded join retries.
+    server.refused_channels["#medre"] = refusal_numeric
     await server.kick("#medre", reason="second")
     await wait_until(lambda: server.join_attempts.get("#medre") == 3, timeout=4)
     await asyncio.sleep(0.2)
