@@ -789,6 +789,40 @@ async def test_send_returns_the_echo_id_when_the_drain_fails_after_it(
     await assert_no_leftover_tasks(server)
 
 
+async def test_matched_echo_without_msgid_confirms_local_handoff(server, tls_paths):
+    """An echo that arrived without a msgid is handoff evidence.
+
+    An echo matching the correlation token resolves the wait even when
+    the server sent no msgid. A socket loss signalled after that echo is
+    not a lost write: send() reports the local handoff instead of the
+    transient lost-before-echo failure that would make core retry.
+    """
+    instance = await FakeIrcServer.start(
+        tls_context=build_server_tls_context(tls_paths[0], tls_paths[1]),
+        suppress_echo=True,
+    )
+    try:
+        connection, _ = make_connection(instance, tls_paths)
+        await connection.open()
+        send_task = asyncio.ensure_future(
+            connection.send(_outbound("#medre", "token only"))
+        )
+        await wait_until(lambda: connection._pending_echoes, timeout=4.0)
+        pending = connection._pending_echoes[0]
+        assert pending.token, "the write carried the correlation tag"
+        # A matched echo without a msgid resolves the wait ...
+        connection._resolve_pending_echo(pending.channel_key, pending.text, None, pending.token)
+        await wait_until(lambda: pending.future.done(), timeout=4.0)
+        # ... and a socket loss signalled afterwards must not turn the
+        # delivered line into a retryable failure.
+        connection._on_socket_gone()
+        assert await send_task is None
+        await connection.close()
+        await assert_no_leftover_tasks(instance)
+    finally:
+        await instance.stop()
+
+
 async def test_send_returns_echo_msgid(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()

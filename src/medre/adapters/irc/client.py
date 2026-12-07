@@ -124,6 +124,9 @@ class _PendingEcho:
     future: asyncio.Future[str | None]
     token: str
     written: bool = False
+    #: A server echo matched this write (the token came back), even when
+    #: the echo carried no msgid; distinct from the socket-loss resolution.
+    echoed: bool = False
 
 
 _ACTIVE_WRITE: ContextVar[_PendingEcho | None] = ContextVar(
@@ -1025,6 +1028,11 @@ class IrcClient:
                 msgid = pending.future.result()
             if msgid is not None:
                 return msgid
+            if pending.echoed:
+                # A matched echo without a msgid arrived: the transport
+                # handoff stands even if the socket then dropped. Local
+                # evidence, never a retryable failure.
+                return None
             if self._closed_event.is_set():
                 # The write and its drain completed, but the socket died
                 # before the correlated echo arrived: the server provably
@@ -1335,6 +1343,7 @@ class IrcClient:
                 and pending.channel_key == key
                 and pending.text == text
             ):
+                pending.echoed = True
                 pending.future.set_result(msgid)
                 return
 
