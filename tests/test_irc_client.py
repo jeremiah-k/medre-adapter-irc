@@ -756,6 +756,39 @@ async def test_pace_starvation_fails_without_writing(server, tls_paths):
     await connection.close()
 
 
+async def test_send_returns_the_echo_id_when_the_drain_fails_after_it(
+    server, tls_paths
+):
+    """A drain failure after the server echo is delivery evidence, not loss.
+
+    The reader resolves the echo future while send() is still waiting for
+    the write's drain. When that drain then fails, send() reports the
+    recorded msgid — the server provably processed the line — instead of
+    a transient failure that would make core retry and duplicate it.
+    """
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    writer = connection._client.connection.writer
+    original_drain = writer.drain
+
+    async def failing_drain():
+        pending = connection._pending_echoes[0] if connection._pending_echoes else None
+        if pending is not None:
+            await wait_until(lambda: pending.future.done(), timeout=4.0)
+            if not pending.future.cancelled() and pending.future.result() is not None:
+                raise OSError("drain failed after the echo")
+        return await original_drain()
+
+    writer.drain = failing_drain
+    try:
+        msgid = await connection.send(_outbound("#medre", "evidenced"))
+        assert msgid is not None
+    finally:
+        writer.drain = original_drain
+    await connection.close()
+    await assert_no_leftover_tasks(server)
+
+
 async def test_send_returns_echo_msgid(server, tls_paths):
     connection, _ = make_connection(server, tls_paths)
     await connection.open()

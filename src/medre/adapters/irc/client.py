@@ -1049,8 +1049,14 @@ class IrcClient:
                 # The transport failed around the write: the bytes reached
                 # asyncio's buffer but the server never accepted
                 # responsibility for them. Transient — core retries, which
-                # cannot duplicate a line the server never saw.
+                # cannot duplicate a line the server never saw. An echo
+                # that already matched this write's correlation token is
+                # the exception: the server provably processed the line,
+                # so its msgid is delivery evidence, never a retry.
+                msgid = self._echo_result(pending)
                 self._on_socket_gone()
+                if msgid is not None:
+                    return msgid
                 raise AdapterSendError(
                     "IRC connection failed during the send"
                 ) from None
