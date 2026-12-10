@@ -1,7 +1,6 @@
 """Declarative entry point for the IRC adapter (registration stays light)."""
 
 from medre.adapter_spec import (
-    ADAPTER_API_VERSION,
     AdapterSample,
     AdapterSpec,
     NativeSetupInstructions,
@@ -23,7 +22,8 @@ def adapter_spec() -> AdapterSpec:
     package = "medre.adapters.irc"
     return AdapterSpec(
         transport="irc",
-        api_version=ADAPTER_API_VERSION,
+        # Declared literally; reading the core constant would hide API mismatches.
+        api_version=1,
         config=SymbolRef(f"{package}.config", "IrcConfig"),
         runtime_config=None,
         adapter=SymbolRef(f"{package}.adapter", "IrcAdapter"),
