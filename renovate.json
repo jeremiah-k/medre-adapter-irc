@@ -57,11 +57,7 @@
     {
       "description": "Update Python test tooling together each Monday",
       "matchManagers": ["pep621"],
-      "matchPackageNames": [
-        "pytest",
-        "pytest-asyncio",
-        "pytest-timeout"
-      ],
+      "matchPackageNames": ["pytest", "pytest-asyncio", "pytest-timeout"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "Python test tooling",
       "schedule": ["* * * * 1"]
