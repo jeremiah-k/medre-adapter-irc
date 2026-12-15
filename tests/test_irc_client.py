@@ -1824,24 +1824,45 @@ class _DrainExplodingWriter:
         return None
 
 
-async def test_drain_failure_after_the_write_raises_transiently(server, tls_paths):
-    """A drain that fails after the write is a transient failure, not evidence.
-
-    The bytes reached asyncio's buffer, but the transport failed before the
-    server accepted responsibility for them: the line may have been
-    processed or not, so the send raises a transient ``AdapterSendError``
-    and core retries — it cannot duplicate a line the server never saw.
-    """
+async def test_drain_failure_after_the_write_fences_replay(server, tls_paths):
+    """Bytes reached the transport; a failed drain cannot prove non-delivery."""
     connection, _ = make_connection(server, tls_paths)
     await connection.open()
     writer = _DrainExplodingWriter()
     original = connection._client.connection.writer
     connection._client.connection.writer = writer
-    with pytest.raises(AdapterSendError):
+    with pytest.raises(AdapterSendError, match="post-write outcome is unknown") as exc:
         await connection.send(_outbound("#medre", "uncertain"))
+    assert exc.value.transient is False
     assert writer.written and b"PRIVMSG #medre" in writer.written[0]
     connection._client.connection.writer = original
     await connection.close()
+    await assert_no_leftover_tasks(server)
+
+
+async def test_synchronous_write_exception_fences_replay(server, tls_paths):
+    """An exception inside write cannot prove the line was never sent."""
+
+    class ExplodingWriter(_DrainExplodingWriter):
+        def write(self, data):
+            super().write(data)
+            raise OSError("write failed after accepting bytes")
+
+    connection, _ = make_connection(server, tls_paths)
+    await connection.open()
+    writer = ExplodingWriter()
+    original = connection._client.connection.writer
+    connection._client.connection.writer = writer
+    try:
+        with pytest.raises(
+            AdapterSendError, match="post-write outcome is unknown"
+        ) as exc:
+            await connection.send(_outbound("#medre", "uncertain"))
+        assert exc.value.transient is False
+        assert writer.written and b"PRIVMSG #medre" in writer.written[0]
+    finally:
+        connection._client.connection.writer = original
+        await connection.close()
     await assert_no_leftover_tasks(server)
 
 

@@ -124,6 +124,7 @@ class _PendingEcho:
     future: asyncio.Future[str | None]
     token: str
     written: bool = False
+    write_started: bool = False
     #: A server echo matched this write (the token came back), even when
     #: the echo carried no msgid; distinct from the socket-loss resolution.
     echoed: bool = False
@@ -177,9 +178,15 @@ class _MedreConnection(Connection):
             return
         # The pinned SDK writes synchronously and then awaits StreamWriter.drain.
         # Preserve that boundary instead of treating drain failure as no write.
-        self.writer.write(data)
+        writer = self.writer
+        if writer is None:
+            raise ConnectionError("IRC transport writer unavailable")
+        # Once the native write is invoked, even a synchronous exception
+        # cannot establish that no bytes reached the socket.
+        pending.write_started = True
+        writer.write(data)
         pending.written = True
-        await self.writer.drain()
+        await writer.drain()
 
     def create_tls_context(self) -> ssl.SSLContext:
         if self._context_factory is not None:
@@ -1038,15 +1045,12 @@ class IrcClient:
                 # evidence, never a retryable failure.
                 return None
             if self._closed_event.is_set():
-                # The write and its drain completed, but the socket died
-                # before the correlated echo arrived: the server provably
-                # or possibly never processed the line. Report a transient
-                # failure so core retries — an at-least-once duplicate is
-                # safer than a silently lost line. An echo without a msgid
-                # still resolves the future; only a missing echo at the
-                # moment of a socket loss is the uncertain case.
+                # The line may already have been processed. IRC has no
+                # native idempotency key: fence fresh replay and leave the
+                # operator to reconcile the unknown outcome.
                 raise AdapterSendError(
-                    "IRC connection was lost before the echo arrived"
+                    "IRC post-write outcome is unknown; inspect before replay",
+                    transient=False,
                 ) from None
             # Socket alive, echo window elapsed (or an echo without a
             # msgid): the transport proves the handoff, the server never
@@ -1057,27 +1061,29 @@ class IrcClient:
                 raise SendCancelled(self._echo_result(pending)) from None
             raise
         except (AttributeError, TimeoutError, OSError):
-            if pending is not None and pending.written:
-                # The transport failed around the write: the bytes reached
-                # asyncio's buffer but the server never accepted
-                # responsibility for them. Transient — core retries, which
-                # cannot duplicate a line the server never saw. An echo
-                # that already matched this write's correlation token is
-                # the exception: the server provably processed the line,
-                # so its msgid is delivery evidence, never a retry.
+            if pending is not None and pending.write_started:
+                # A failed drain does not prove the server missed the line.
+                # Preserve an already matched echo, even without a msgid.
                 msgid = self._echo_result(pending)
+                echoed = pending.echoed
                 self._on_socket_gone()
-                if msgid is not None:
+                if msgid is not None or echoed:
                     return msgid
                 raise AdapterSendError(
-                    "IRC connection failed during the send"
+                    "IRC post-write outcome is unknown; inspect before replay",
+                    transient=False,
                 ) from None
             raise AdapterSendError("IRC connection closed during send") from None
         except Exception:
-            if pending is not None and pending.written:
+            if pending is not None and pending.write_started:
+                msgid = self._echo_result(pending)
+                echoed = pending.echoed
                 self._on_socket_gone()
+                if msgid is not None or echoed:
+                    return msgid
                 raise AdapterSendError(
-                    "IRC connection failed during the send"
+                    "IRC post-write outcome is unknown; inspect before replay",
+                    transient=False,
                 ) from None
             raise
         finally:
