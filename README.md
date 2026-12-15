@@ -4,6 +4,23 @@ Bridge plain-text messages between selected IRC channels and other MEDRE
 adapters. The adapter connects over TLS with SASL and joins exactly the
 channels named in its allowed list.
 
+## Install
+
+Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install
+MEDRE and this adapter in the same persistent tool environment:
+
+```bash
+uv tool install medre
+medre adapters install irc
+```
+
+The adapter supports Python 3.11–3.15 and pins its SDK (`pydle[sasl]==1.2.0`).
+For a persistent bridge, prefer one locked uv project that adds `medre` and
+`medre-adapter-irc` together and starts commands with `uv run --locked`.
+Installing from a repository checkout stays supported for development; see
+the
+[adapter installation guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/adapter-installation.md).
+
 See the [setup guide](docs/setup.md) for network account setup, SASL
 configuration, and a [bidirectional Matrix route](examples/matrix-irc.yaml).
 
