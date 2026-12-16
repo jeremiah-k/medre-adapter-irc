@@ -86,9 +86,11 @@ verification always uses the system trust store.
 ### Smoke-test without a network
 
 A generated `medre config sample` includes the adapter's SDK-free fake — two
-instances routed to each other — so the routing and evidence path can be
-exercised with no IRC server at all. Generate the sample and pass its path to
-both commands, so an existing default configuration cannot change the test:
+instances, `irc_1` and `irc_2`, connected by one one-way `sample_bridge` route
+(`source_to_dest`, from `irc_1` to `irc_2`, `#medre` as the destination
+channel) — so the routing and evidence path can be exercised with no IRC
+server at all. Generate the sample and pass its path to both commands, so an
+existing default configuration cannot change the test:
 
 ```sh
 medre config sample > /tmp/medre-irc-smoke.yaml
