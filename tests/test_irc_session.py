@@ -826,3 +826,17 @@ async def test_retired_connection_callback_cannot_admit_after_restart():
     await eventually(lambda: len(received) == 1)
     assert received[0].text == "current"
     await session.stop()
+
+
+async def test_native_uncertain_outcome_remains_nonretryable():
+    failure = AdapterSendError("IRC post-write outcome is unknown", transient=False)
+    factory = Factory(send_error=failure)
+    session = make_session(factory)
+    await session.start()
+    try:
+        with pytest.raises(AdapterSendError) as exc:
+            await session.send(outbound("unknown"))
+        assert exc.value is failure
+        assert exc.value.transient is False
+    finally:
+        await session.stop()

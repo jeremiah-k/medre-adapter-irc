@@ -169,8 +169,11 @@ One outbound delivery is one paced `PRIVMSG` wire line. A server echo that
 carries the write's correlation tag and a `msgid` confirms the handoff as
 `remote_service`; otherwise the delivery reports `local_transport` with a note
 that recipient delivery is unconfirmed — a local write is not recipient
-acknowledgement. A socket loss before any correlated echo fails the delivery
-transiently so the line is retried rather than lost. A refused join degrades
+acknowledgement. A socket loss after a write but before any correlated echo, or a write/drain
+failure after native write invocation, leaves the outcome unknown. MEDRE fences automatic replay
+(`transient=False`); inspect the server or recipient before any deliberate
+replay. Retryable pre-write connection failures remain retryable; permanent
+configuration refusals remain permanent. A refused join degrades
 health and retries at a bounded rate while the channels that are still joined
 keep relaying. Test both bridge directions from an independent IRC
 participant.

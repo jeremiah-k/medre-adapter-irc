@@ -503,10 +503,9 @@ class IrcSession:
             raise AdapterSendError("IRC session is not ready")
         try:
             return await connection.send(line)
-        except AdapterPermanentError:
-            # The connection's permanent refusals (oversize, control
-            # characters) must surface as permanent: a transient mapping
-            # here would retry a delivery that can never succeed.
+        except AdapterSendError:
+            # Preserve the connection's retry authorization, including an
+            # unknown post-write outcome. A fresh retry could duplicate it.
             raise
         except Exception:
             raise AdapterSendError("IRC transport write failed") from None

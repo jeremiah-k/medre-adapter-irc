@@ -742,17 +742,8 @@ async def test_adapter_restart_against_same_store_admits_nothing_twice(
 # ---------------------------------------------------------------------------
 
 
-async def test_send_in_flight_across_socket_drop_raises_transiently(tls_paths):
-    """A write whose socket dies inside the echo window is retried, never lied about.
-
-    The server negotiates echo-message but withholds its echo, so the write
-    is guaranteed to sit in its echo window when the socket drops: the
-    write and its drain completed, but the server provably or possibly
-    never processed the line, so the send must raise a transient
-    ``AdapterSendError`` (core retries; an at-least-once duplicate is
-    safer than a silently lost line) instead of recording an unconfirmed
-    local handoff. The recovered connection must accept writes again.
-    """
+async def test_send_in_flight_across_socket_drop_fences_replay(tls_paths):
+    """A lost echo leaves an unknown outcome; the recovered link can send new work."""
     cert, key = tls_paths
     caps = (
         "sasl echo-message server-time message-tags multi-prefix extended-join "
@@ -774,8 +765,11 @@ async def test_send_in_flight_across_socket_drop_raises_transiently(tls_paths):
             await wait_until(lambda: len(client_privmsgs(instance)) == 1, timeout=4.0)
             assert not delivery.done()
             await instance.drop_connection()
-            with pytest.raises(AdapterSendError):
+            with pytest.raises(
+                AdapterSendError, match="post-write outcome is unknown"
+            ) as exc:
                 await delivery
+            assert exc.value.transient is False
             assert await health_becomes(built, "healthy") == "healthy"
             result = await built.adapter.deliver(rendered("after the storm"))
             assert result.confirmation_level == "local_transport"
