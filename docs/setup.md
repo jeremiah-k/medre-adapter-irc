@@ -150,14 +150,28 @@ the SASL password and certificate key paths — the password must not appear.
 
 ## Verify
 
-Add another adapter instance, then build and inspect the bridge:
+`medre config bridge` connects two enabled adapter instances and refuses a
+single-instance file with `Two enabled adapter instances are required`, so the
+file passed to `--config` must hold both connection blocks. Add the second
+instance to the private `connections.yaml` first: edit the file and add the
+other provider's block, or, when that provider declares a native setup form,
+run `medre config native` — it prompts for the new connection offline, reads
+the existing file, and saves the combined connections to a new path, never
+overwriting the input or an existing output. IRC declares no native form, so a
+second IRC instance is a hand edit.
 
-```bash
-medre config bridge --config connections.yaml --output bridge.yaml
+```sh
+medre config native --transport PROVIDER --adapter-id NEW_ID \
+  --config connections.yaml --output connections-2.yaml
+medre config bridge --config connections-2.yaml --output bridge.yaml
 medre config check --config bridge.yaml
 medre routes plan --config bridge.yaml
 medre run --config bridge.yaml
 ```
+
+The builder keeps every connection from the input file in `bridge.yaml`, so
+the check, plan and run steps cover both instances. After a hand edit, pass
+`connections.yaml` to `medre config bridge` instead of `connections-2.yaml`.
 
 Use the configured channel, such as `#medre`, as the context. Startup is
 bounded by `connect_timeout_seconds`: the adapter registers, authenticates and
