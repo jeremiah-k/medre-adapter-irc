@@ -1,3 +1,5 @@
+import os
+import pty
 import subprocess
 import sys
 from dataclasses import replace
@@ -166,31 +168,46 @@ def test_other_sasl_mechanisms_are_rejected(mechanism):
         ).validate()
 
 
-def test_native_setup_prints_guidance_without_creating_config(tmp_path):
+def test_native_setup_refuses_with_no_provider_prompts_and_no_matrix_leak(tmp_path):
+    """IRC declares no native setup prompts or informational journey.
+
+    ``medre config native --transport irc`` must report that cleanly
+    (exit 2, no file written) and never render a Matrix journey: the
+    removed declaration named ``matrix-irc.yaml``, and any such filename
+    in the output would send IRC operators into another transport's
+    setup. A pty on stdin skips the interactive-terminal gate so the
+    no-prompts refusal itself is observed.
+    """
     output = tmp_path / "bridge.yaml"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "medre",
-            "config",
-            "native",
-            "--transport",
-            "irc",
-            "--adapter-id",
-            "irc_bridge",
-            "--output",
-            str(output),
-        ],
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=15,
-        text=True,
-    )
-    assert "IRC network account and channels" in result.stdout
-    assert "medre run --config matrix-irc.yaml" in result.stdout
-    assert "Classification: informational_only" in result.stdout
+    master, slave = pty.openpty()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "medre",
+                "config",
+                "native",
+                "--transport",
+                "irc",
+                "--adapter-id",
+                "irc_bridge",
+                "--output",
+                str(output),
+            ],
+            check=False,
+            capture_output=True,
+            stdin=slave,
+            timeout=15,
+            text=True,
+        )
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert result.returncode == 2
+    combined = result.stdout + result.stderr
+    assert "no provider-declared native setup prompts" in combined
+    assert "matrix" not in combined.lower()
     assert not output.exists()
 
 

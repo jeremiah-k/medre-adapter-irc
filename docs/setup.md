@@ -5,8 +5,9 @@ other MEDRE adapters. It connects over TLS with SASL and joins exactly the
 channels named in its allowlist. The [capabilities
 summary](../README.md#capabilities) states what the adapter supports and
 withholds; this page is the full setup, options, and troubleshooting
-reference. For a ready two-adapter route, copy the
-[Matrix/IRC example](../examples/matrix-irc.yaml).
+reference. To bridge a second adapter, follow the guided two-instance flow in
+[Verify](#verify); the [Matrix/IRC example](../examples/matrix-irc.yaml) is
+one optional worked pairing.
 
 ## Install
 
@@ -86,9 +87,11 @@ verification always uses the system trust store.
 ### Smoke-test without a network
 
 A generated `medre config sample` includes the adapter's SDK-free fake — two
-instances routed to each other — so the routing and evidence path can be
-exercised with no IRC server at all. Generate the sample and pass its path to
-both commands, so an existing default configuration cannot change the test:
+instances, `irc_1` and `irc_2`, connected by one one-way `sample_bridge` route
+(`source_to_dest`, from `irc_1` to `irc_2`, `#medre` as the destination
+channel) — so the routing and evidence path can be exercised with no IRC
+server at all. Generate the sample and pass its path to both commands, so an
+existing default configuration cannot change the test:
 
 ```sh
 medre config sample > /tmp/medre-irc-smoke.yaml
@@ -97,7 +100,7 @@ medre smoke --config /tmp/medre-irc-smoke.yaml \
   --storage-path /tmp/medre-irc-smoke.db --json
 ```
 
-### Worked example: a bidirectional Matrix route
+### Worked example (optional): a bidirectional Matrix route
 
 1. Copy [the example route](../examples/matrix-irc.yaml) into a private
    working directory and replace the Matrix homeserver, user, room and the
@@ -114,11 +117,13 @@ medre smoke --config /tmp/medre-irc-smoke.yaml \
    medre adapter matrix auth login
    ```
 
-   Enter the Matrix account and password when prompted. If the homeserver
-   needs an explicit HTTPS URL, use `--homeserver URL --user MXID --password-stdin`
-   and supply the password from a private file or secret manager. The
-   command stores the access token and device ID together in the private
-   config directory for the runtime to load.
+   `medre adapter matrix auth login` is the Matrix adapter's own
+   provisioning command; its
+   [setup guide](https://github.com/jeremiah-k/medre-adapter-matrix/blob/main/docs/setup.md)
+   covers the account, homeserver, and non-interactive password input it
+   accepts. The command stores the access token and device ID together in
+   the private config directory exported above, and the runtime loads them
+   from there.
 
 3. Export the IRC SASL credential for the route's instance as described in
    [Configure the network account](#configure-the-network-account).
@@ -146,14 +151,28 @@ the SASL password and certificate key paths — the password must not appear.
 
 ## Verify
 
-Add another adapter instance, then build and inspect the bridge:
+`medre config bridge` connects two enabled adapter instances and refuses a
+single-instance file with `Two enabled adapter instances are required`, so the
+file passed to `--config` must hold both connection blocks. Add the second
+instance to the private `connections.yaml` first: edit the file and add the
+other provider's block, or, when that provider declares a native setup form,
+run `medre config native` — it prompts for the new connection offline, reads
+the existing file, and saves the combined connections to a new path, never
+overwriting the input or an existing output. IRC declares no native form, so a
+second IRC instance is a hand edit.
 
-```bash
-medre config bridge --config connections.yaml --output bridge.yaml
+```sh
+medre config native --transport PROVIDER --adapter-id NEW_ID \
+  --config connections.yaml --output connections-2.yaml
+medre config bridge --config connections-2.yaml --output bridge.yaml
 medre config check --config bridge.yaml
 medre routes plan --config bridge.yaml
 medre run --config bridge.yaml
 ```
+
+The builder keeps every connection from the input file in `bridge.yaml`, so
+the check, plan and run steps cover both instances. After a hand edit, pass
+`connections.yaml` to `medre config bridge` instead of `connections-2.yaml`.
 
 Use the configured channel, such as `#medre`, as the context. Startup is
 bounded by `connect_timeout_seconds`: the adapter registers, authenticates and
@@ -261,8 +280,8 @@ history and withheld from live relay, so a server clock lagging the bridge
 misclassifies live lines for the length of the skew after start.
 
 Check redaction before sharing logs or a support bundle, as described in the
-[worked example](#worked-example-a-bidirectional-matrix-route): the SASL
-password must not appear.
+[optional worked example](#worked-example-optional-a-bidirectional-matrix-route):
+the SASL password must not appear.
 
 ## Reference
 

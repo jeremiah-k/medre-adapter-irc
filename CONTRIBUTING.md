@@ -44,8 +44,11 @@ On Python 3.13, additionally install `medre-adapter-matrix==0.3.0` with
 only, and run `python -m pytest tests/test_irc_runtime_route.py`. This
 exercises both route legs and SQLite restart admission. Check the example
 with `medre config check --config examples/matrix-irc.yaml` and
-`medre routes plan --config examples/matrix-irc.yaml`; run them without
-`MEDRE_*` variables in the environment, which medre refuses outright. The
+`medre routes plan --config examples/matrix-irc.yaml`. Run them with no
+transport-prefixed variables (`MEDRE_IRC_*`, `MEDRE_MATRIX_*`, and similar)
+in the environment, which medre refuses outright; core applies recognized
+variables such as `MEDRE_DB_PATH` and ignores unknown `MEDRE_*` names, so
+run the two checks with those overrides unset as well. The
 example carries no Matrix token, and released core fills an empty
 `access_token` from `$XDG_CONFIG_HOME/medre/credentials/matrix.json`
 during validation — before environment overrides apply — so run the two
