@@ -372,6 +372,17 @@ async def test_send_refuses_oversize_body_before_any_write():
     await session.stop()
 
 
+async def test_send_enforces_the_configured_budget_not_the_wire_ceiling():
+    factory = Factory()
+    session = make_session(factory, make_config(max_text_bytes=60))
+    await session.start()
+    with pytest.raises(AdapterPermanentError, match="at most 60 bytes"):
+        await session.send(outbound("x" * 61))
+    assert factory.connections[0].send_calls == []
+    assert await session.send(outbound("x" * 60)) == "echo-msgid"
+    await session.stop()
+
+
 async def test_send_paces_lines_at_least_send_pace_seconds_apart():
     log: list = []
     factory = Factory(log=log)

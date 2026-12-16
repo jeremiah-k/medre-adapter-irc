@@ -1,9 +1,10 @@
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
-from medre.adapters.irc.config import IrcConfig, channel_key
+from medre.adapters.irc.config import MAX_TEXT_BYTES_DEFAULT, IrcConfig, channel_key
 
 
 def test_registration_import_does_not_load_configuration_or_storage():
@@ -76,6 +77,19 @@ assert "pydle" not in sys.modules
 def test_invalid_channels(channels):
     with pytest.raises(ValueError):
         IrcConfig("bridge", "irc.example.org", channels).validate()
+
+
+def test_max_text_bytes_defaults_to_the_advertised_budget_within_wire_bounds():
+    default = IrcConfig("bridge", "irc.example.org", ("#medre",)).validate()
+    assert default.max_text_bytes == MAX_TEXT_BYTES_DEFAULT == 400
+    for value in (50, 440):
+        adjusted = replace(default, max_text_bytes=value).validate()
+        assert adjusted.max_text_bytes == value
+    for value in (49, 441, 50.5, "400", True):
+        with pytest.raises(
+            ValueError, match=r"max_text_bytes must be an integer in 50\.\.440"
+        ):
+            replace(default, max_text_bytes=value).validate()
 
 
 @pytest.mark.parametrize("channel", ["#medre", "#MEDRE", "#_[a]\\]^{}|~"])

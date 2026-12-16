@@ -6,6 +6,7 @@ confirmation levels, diagnostics), not about the session machine, which
 ``test_irc_session.py`` owns.
 """
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -23,6 +24,7 @@ from medre.core.contracts import (
 from medre.core.rendering.renderer import RenderingResult
 
 from medre.adapters.irc.adapter import IrcAdapter, startup_reason
+from medre.adapters.irc.config import MAX_TEXT_BYTES_DEFAULT, TEXT_BYTES_LIMIT
 from medre.adapters.irc.fake import FakeIrcAdapter
 from medre.adapters.irc.profile import CAPABILITIES
 from medre.adapters.irc.protocols import InboundLine
@@ -166,7 +168,8 @@ async def test_started_session_receives_the_admission_callback():
     assert admitted[0][0].payload["text"] == "owned callback"
     info = await instance.health_check()
     assert info.health == "healthy"
-    assert info.version and info.capabilities is CAPABILITIES
+    assert info.version and info.capabilities == CAPABILITIES
+    assert info.capabilities.max_text_bytes == MAX_TEXT_BYTES_DEFAULT
     await instance.stop(5)
     assert factory_sessions[0].stop_timeouts == [5]
     assert instance._session is None
@@ -445,9 +448,24 @@ async def test_startup_info_and_diagnostics_shapes():
 async def test_capabilities_parity_with_the_fake():
     instance = adapter()
     fake = FakeIrcAdapter(adapter_id="contract_probe")
-    assert instance._capabilities == fake._capabilities
-    assert instance._capabilities is CAPABILITIES
+    assert instance._capabilities == fake._capabilities == CAPABILITIES
     assert instance.platform == fake.platform == "irc"
+
+
+async def test_effective_capabilities_carry_the_configured_budget():
+    for budget in (60, MAX_TEXT_BYTES_DEFAULT, TEXT_BYTES_LIMIT):
+        instance = adapter(session_factory=FakeSession, max_text_bytes=budget)
+        expected = replace(CAPABILITIES, max_text_bytes=budget)
+        assert instance._capabilities == expected
+        context, _ = make_context()
+        await instance.start(context)
+        try:
+            info = await instance.health_check()
+            assert info.health == "healthy"
+            assert info.capabilities == expected
+            assert info.capabilities.max_text_bytes == budget
+        finally:
+            await instance.stop(5)
 
 
 async def test_startup_reason_wording():

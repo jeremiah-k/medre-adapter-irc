@@ -26,7 +26,7 @@ from medre.core.events import (
 )
 from msgspec.structs import replace as replace_event
 
-from medre.adapters.irc.config import SAMPLE_CHANNEL
+from medre.adapters.irc.config import MAX_TEXT_BYTES_DEFAULT, SAMPLE_CHANNEL
 from medre.adapters.irc.renderer import TEXT_BYTES_LIMIT, IrcRenderer
 
 TARGET = "irc-test"
@@ -182,6 +182,12 @@ async def test_wire_bound_never_exceeds_one_line(renderer, config, render_contex
     renderer._configs[TARGET] = replace(config, max_text_bytes=TEXT_BYTES_LIMIT)
     result = await render(renderer, render_context(), message(text="x" * 5_000))
     assert len(result.payload["text"].encode("utf-8")) == TEXT_BYTES_LIMIT
+
+
+async def test_default_budget_is_the_advertised_default(renderer, render_context):
+    result = await render(renderer, render_context(), message(text="x" * 5_000))
+    assert len(result.payload["text"].encode("utf-8")) == MAX_TEXT_BYTES_DEFAULT
+    assert result.metadata["max_text_bytes"] == MAX_TEXT_BYTES_DEFAULT == 400
 
 
 @pytest.mark.parametrize("overhead", [0, 1])
