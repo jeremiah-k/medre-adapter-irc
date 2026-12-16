@@ -116,11 +116,13 @@ medre smoke --config /tmp/medre-irc-smoke.yaml \
    medre adapter matrix auth login
    ```
 
-   Enter the Matrix account and password when prompted. If the homeserver
-   needs an explicit HTTPS URL, use `--homeserver URL --user MXID --password-stdin`
-   and supply the password from a private file or secret manager. The
-   command stores the access token and device ID together in the private
-   config directory for the runtime to load.
+   `medre adapter matrix auth login` is the Matrix adapter's own
+   provisioning command; its
+   [setup guide](https://github.com/jeremiah-k/medre-adapter-matrix/blob/main/docs/setup.md)
+   covers the account, homeserver, and non-interactive password input it
+   accepts. The command stores the access token and device ID together in
+   the private config directory exported above, and the runtime loads them
+   from there.
 
 3. Export the IRC SASL credential for the route's instance as described in
    [Configure the network account](#configure-the-network-account).
