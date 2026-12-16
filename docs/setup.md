@@ -5,8 +5,9 @@ other MEDRE adapters. It connects over TLS with SASL and joins exactly the
 channels named in its allowlist. The [capabilities
 summary](../README.md#capabilities) states what the adapter supports and
 withholds; this page is the full setup, options, and troubleshooting
-reference. For a ready two-adapter route, copy the
-[Matrix/IRC example](../examples/matrix-irc.yaml).
+reference. To bridge a second adapter, follow the guided two-instance flow in
+[Verify](#verify); the [Matrix/IRC example](../examples/matrix-irc.yaml) is
+one optional worked pairing.
 
 ## Install
 
@@ -99,7 +100,7 @@ medre smoke --config /tmp/medre-irc-smoke.yaml \
   --storage-path /tmp/medre-irc-smoke.db --json
 ```
 
-### Worked example: a bidirectional Matrix route
+### Worked example (optional): a bidirectional Matrix route
 
 1. Copy [the example route](../examples/matrix-irc.yaml) into a private
    working directory and replace the Matrix homeserver, user, room and the
@@ -279,8 +280,8 @@ history and withheld from live relay, so a server clock lagging the bridge
 misclassifies live lines for the length of the skew after start.
 
 Check redaction before sharing logs or a support bundle, as described in the
-[worked example](#worked-example-a-bidirectional-matrix-route): the SASL
-password must not appear.
+[optional worked example](#worked-example-optional-a-bidirectional-matrix-route):
+the SASL password must not appear.
 
 ## Reference
 

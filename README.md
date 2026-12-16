@@ -22,7 +22,8 @@ the
 [adapter installation guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/adapter-installation.md).
 
 See the [setup guide](docs/setup.md) for network account setup, SASL
-configuration, and a [bidirectional Matrix route](examples/matrix-irc.yaml).
+configuration, and the guided flow that bridges two adapter instances; the
+[Matrix/IRC example](examples/matrix-irc.yaml) is one optional worked pairing.
 
 ## Capabilities
 
