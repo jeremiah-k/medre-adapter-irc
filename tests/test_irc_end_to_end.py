@@ -1148,14 +1148,17 @@ async def test_hard_ceiling_body_fits_one_wire_line(server, tls_paths):
     440-byte body at a 50-byte channel through deliver to the real client
     and asserts the single wire line stayed within 512 bytes.
     """
-    from medre.adapters.irc.config import TEXT_BYTES_LIMIT
+    from medre.adapters.irc.config import MAX_TEXT_BYTES_DEFAULT, TEXT_BYTES_LIMIT
     from medre.adapters.irc.events import message_event
     from medre.adapters.irc.profile import CAPABILITIES
     from medre.adapters.irc.renderer import TEXT_BYTES_LIMIT as RENDERER_LIMIT
     from medre.adapters.irc.renderer import IrcRenderer
 
-    # The three declared ceilings agree (config, renderer, capabilities).
-    assert TEXT_BYTES_LIMIT == RENDERER_LIMIT == CAPABILITIES.max_text_bytes
+    # The wire ceilings agree (config, renderer); the static profile
+    # advertises the default budget, which stays inside those ceilings.
+    assert TEXT_BYTES_LIMIT == RENDERER_LIMIT == 440
+    assert CAPABILITIES.max_text_bytes == MAX_TEXT_BYTES_DEFAULT == 400
+    assert CAPABILITIES.max_text_bytes <= TEXT_BYTES_LIMIT
 
     long_channel = "#" + "a" * 49  # 50 bytes: the channel pattern maximum
     built = build_stack(

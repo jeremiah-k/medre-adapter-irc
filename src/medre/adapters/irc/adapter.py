@@ -28,7 +28,7 @@ from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
 from .config import IrcConfig, channel_key
 from .events import message_event, message_id_for
-from .profile import CAPABILITIES, VERSION
+from .profile import VERSION, effective_capabilities
 from .protocols import InboundLine, OutboundLine, SendCancelled, validate_stop_timeout
 from .session import STOPPED_BEFORE_READY_WORDING
 
@@ -75,7 +75,7 @@ class IrcAdapter(AdapterContract):
         super().__init__()
         self._config = config.validate()
         self.adapter_id = config.adapter_id
-        self._capabilities = CAPABILITIES
+        self._capabilities = effective_capabilities(self._config.max_text_bytes)
         self.ctx: AdapterContext | None = None
         self._session: IrcSession | None = None
         self._session_factory = session_factory
@@ -201,7 +201,12 @@ class IrcAdapter(AdapterContract):
         else:
             health = await session.health()
         return AdapterInfo(
-            self.adapter_id, self.platform, self.role, VERSION, CAPABILITIES, health
+            self.adapter_id,
+            self.platform,
+            self.role,
+            VERSION,
+            self._capabilities,
+            health,
         )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:

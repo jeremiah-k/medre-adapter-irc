@@ -5,7 +5,7 @@ from medre.core.contracts import AdapterPermanentError
 from medre.core.events import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
-from medre.adapters.irc.config import SAMPLE_CHANNEL
+from medre.adapters.irc.config import MAX_TEXT_BYTES_DEFAULT, SAMPLE_CHANNEL
 from medre.adapters.irc.fake import FakeIrcAdapter
 from medre.adapters.irc.profile import CAPABILITIES
 
@@ -70,6 +70,7 @@ async def test_capabilities_match_the_declared_profile(config, context):
     try:
         info = await adapter.health_check()
         assert info.capabilities == CAPABILITIES
+        assert info.capabilities.max_text_bytes == MAX_TEXT_BYTES_DEFAULT == 400
         assert adapter._capabilities == CAPABILITIES
     finally:
         await adapter.stop()
