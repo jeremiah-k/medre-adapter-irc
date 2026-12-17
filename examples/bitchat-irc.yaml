@@ -1,0 +1,32 @@
+runtime:
+  name: bitchat-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  bitchat:
+    nearby:
+      connection_type: subprocess
+      backend_command:
+        - /opt/litchat/litchat
+        - --headless-mesh
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+
+routes:
+  bitchat_irc:
+    source_adapters: [nearby]
+    dest_adapters: [irc_bridge]
+    source_channel: "#mesh"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

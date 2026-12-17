@@ -7,7 +7,9 @@ summary](../README.md#capabilities) states what the adapter supports and
 withholds; this page is the full setup, options, and troubleshooting
 reference. To bridge a second adapter, follow the guided two-instance flow in
 [Verify](#verify); the [Matrix/IRC example](../examples/matrix-irc.yaml) is
-one optional worked pairing.
+one optional worked pairing, and the
+[example index](../examples/README.md) lists every shipped pairing template
+for this adapter.
 
 ## Install
 
@@ -293,3 +295,5 @@ the SASL password must not appear.
   — the route builder used to connect two adapters.
 - [Matrix/IRC example route](../examples/matrix-irc.yaml) — a complete
   two-adapter route file.
+- [Example index](../examples/README.md) — every shipped pairing template
+  with the adapters and purpose of each.

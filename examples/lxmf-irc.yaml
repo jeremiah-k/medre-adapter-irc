@@ -1,0 +1,31 @@
+runtime:
+  name: lxmf-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  lxmf:
+    lxmf_relay:
+      connection_type: reticulum
+      storage_path: /private/medre/lxmf/relay
+      origin_label: LXMF
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+
+routes:
+  lxmf_irc:
+    source_adapters: [lxmf_relay]
+    dest_adapters: [irc_bridge]
+    source_channel: "0123456789abcdef0123456789abcdef"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

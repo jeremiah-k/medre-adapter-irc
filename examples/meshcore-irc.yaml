@@ -1,0 +1,31 @@
+runtime:
+  name: meshcore-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  meshcore:
+    meshcore_radio:
+      connection_type: tcp
+      host: 192.168.1.100
+      origin_label: MeshCore
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+
+routes:
+  meshcore_irc:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [irc_bridge]
+    source_channel: "0"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

@@ -1,0 +1,35 @@
+runtime:
+  name: irc-xmpp
+
+storage:
+  backend: sqlite
+
+adapters:
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+  xmpp:
+    xmpp_bridge:
+      jid: "bridge@example.org/medre"
+      nickname: "medre"
+      rooms:
+        - "bridge@conference.example.org"
+      peers:
+        - "friend@example.org"
+      origin_label: XMPP
+
+routes:
+  irc_xmpp:
+    source_adapters: [irc_bridge]
+    dest_adapters: [xmpp_bridge]
+    source_channel: "#medre"
+    dest_channel: "bridge@conference.example.org"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
