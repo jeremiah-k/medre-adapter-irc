@@ -144,9 +144,14 @@ class FakeIrcServer:
         cap_ls_lines: list[str] | None = None,
         rst_on_quit: bool = False,
         suppress_echo: bool = False,
+        echo_without_msgid: bool = False,
         isupport_lines: list[str] | None = None,
     ) -> None:
         self.suppress_echo = suppress_echo
+        #: Acknowledge echo-message but strip ``msgid`` from every echoed
+        #: line, keeping the client's own correlation tags: the server
+        #: confirms the echo without granting a native identity.
+        self.echo_without_msgid = echo_without_msgid
         #: ISUPPORT (005) lines sent during registration, one per entry;
         #: empty (the default) keeps the historical no-005 behaviour.
         self.isupport_lines = list(isupport_lines or [])
@@ -558,7 +563,9 @@ class FakeIrcServer:
         if self.suppress_echo or "echo-message" not in connection.acked_caps:
             return
         nick = connection.nick or "anon"
-        prefix = self._message_tags(connection, "bridge", client_tags)
+        prefix = self._message_tags(
+            connection, "bridge", client_tags, with_msgid=not self.echo_without_msgid
+        )
         self._send(connection, f"{prefix}:{nick}!bridge@fake PRIVMSG {target} :{body}")
 
     def _message_tags(
@@ -566,11 +573,14 @@ class FakeIrcServer:
         connection: _ConnectionState,
         account: str,
         client_tags: list[str] | None = None,
+        *,
+        with_msgid: bool = True,
     ) -> str:
         fields: list[str] = []
         if "message-tags" in connection.acked_caps:
-            self.msgid_counter += 1
-            fields.append(f"msgid=msg-{self.msgid_counter}")
+            if with_msgid:
+                self.msgid_counter += 1
+                fields.append(f"msgid=msg-{self.msgid_counter}")
             fields.extend(client_tags or ())
         if "account-tag" in connection.acked_caps:
             fields.append(f"account={account}")

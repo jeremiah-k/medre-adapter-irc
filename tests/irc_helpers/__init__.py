@@ -4,6 +4,7 @@ Importing this package never imports the adapter or pydle; it is plain
 asyncio/stdlib test infrastructure used only by the ``sdk`` lane.
 """
 
+from .faults import FaultedWriter, WriteGate
 from .server import (
     DEFAULT_ADVERTISED_CAPS,
     FakeIrcServer,
@@ -15,7 +16,9 @@ from .server import (
 __all__ = [
     "client_privmsg_lines",
     "DEFAULT_ADVERTISED_CAPS",
+    "FaultedWriter",
     "FakeIrcServer",
+    "WriteGate",
     "build_server_tls_context",
     "client_tls_context_factory",
     "generate_certificate",
