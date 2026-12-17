@@ -1,0 +1,31 @@
+runtime:
+  name: meshtastic-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  meshtastic:
+    meshtastic_radio:
+      connection_type: tcp
+      host: meshtastic.local
+      origin_label: Meshtastic
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+
+routes:
+  meshtastic_irc:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [irc_bridge]
+    source_channel: "0"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

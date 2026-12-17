@@ -23,7 +23,9 @@ the
 
 See the [setup guide](docs/setup.md) for network account setup, SASL
 configuration, and the guided flow that bridges two adapter instances; the
-[Matrix/IRC example](examples/matrix-irc.yaml) is one optional worked pairing.
+[Matrix/IRC example](examples/matrix-irc.yaml) is one optional worked pairing,
+and the [example index](examples/README.md) lists every shipped pairing
+template for this adapter.
 
 ## Capabilities
 

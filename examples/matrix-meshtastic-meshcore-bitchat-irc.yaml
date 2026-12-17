@@ -1,0 +1,130 @@
+runtime:
+  name: matrix-meshtastic-meshcore-bitchat-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist:
+        - "!room:example.org"
+      encryption_mode: plaintext
+  meshtastic:
+    meshtastic_radio:
+      connection_type: tcp
+      host: meshtastic.local
+      origin_label: Meshtastic
+  meshcore:
+    meshcore_radio:
+      connection_type: tcp
+      host: 192.168.1.100
+      origin_label: MeshCore
+  bitchat:
+    nearby:
+      connection_type: subprocess
+      backend_command:
+        - /opt/litchat/litchat
+        - --headless-mesh
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+
+routes:
+  matrix_meshtastic:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [meshtastic_radio]
+    source_channel: "!room:example.org"
+    dest_channel: "0"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  matrix_meshcore:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [meshcore_radio]
+    source_channel: "!room:example.org"
+    dest_channel: "0"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  matrix_bitchat:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [nearby]
+    source_channel: "!room:example.org"
+    dest_channel: "#mesh"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  matrix_irc:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [irc_bridge]
+    source_channel: "!room:example.org"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshtastic_meshcore:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [meshcore_radio]
+    source_channel: "0"
+    dest_channel: "0"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshtastic_bitchat:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [nearby]
+    source_channel: "0"
+    dest_channel: "#mesh"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshtastic_irc:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [irc_bridge]
+    source_channel: "0"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshcore_bitchat:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [nearby]
+    source_channel: "0"
+    dest_channel: "#mesh"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshcore_irc:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [irc_bridge]
+    source_channel: "0"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  bitchat_irc:
+    source_adapters: [nearby]
+    dest_adapters: [irc_bridge]
+    source_channel: "#mesh"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

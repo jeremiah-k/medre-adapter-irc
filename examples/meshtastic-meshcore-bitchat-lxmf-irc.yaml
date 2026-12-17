@@ -1,0 +1,128 @@
+runtime:
+  name: meshtastic-meshcore-bitchat-lxmf-irc
+
+storage:
+  backend: sqlite
+
+adapters:
+  meshtastic:
+    meshtastic_radio:
+      connection_type: tcp
+      host: meshtastic.local
+      origin_label: Meshtastic
+  meshcore:
+    meshcore_radio:
+      connection_type: tcp
+      host: 192.168.1.100
+      origin_label: MeshCore
+  bitchat:
+    nearby:
+      connection_type: subprocess
+      backend_command:
+        - /opt/litchat/litchat
+        - --headless-mesh
+  lxmf:
+    lxmf_relay:
+      connection_type: reticulum
+      storage_path: /private/medre/lxmf/relay
+      origin_label: LXMF
+  irc:
+    irc_bridge:
+      server: "irc.example.org"
+      port: 6697
+      channels:
+        - "#medre"
+      nickname: "medre-bridge"
+      sasl_username: "bridge-account"
+      origin_label: IRC
+
+routes:
+  meshtastic_meshcore:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [meshcore_radio]
+    source_channel: "0"
+    dest_channel: "0"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshtastic_bitchat:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [nearby]
+    source_channel: "0"
+    dest_channel: "#mesh"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshtastic_lxmf:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [lxmf_relay]
+    source_channel: "0"
+    dest_channel: "0123456789abcdef0123456789abcdef"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshtastic_irc:
+    source_adapters: [meshtastic_radio]
+    dest_adapters: [irc_bridge]
+    source_channel: "0"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshcore_bitchat:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [nearby]
+    source_channel: "0"
+    dest_channel: "#mesh"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshcore_lxmf:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [lxmf_relay]
+    source_channel: "0"
+    dest_channel: "0123456789abcdef0123456789abcdef"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  meshcore_irc:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [irc_bridge]
+    source_channel: "0"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  bitchat_lxmf:
+    source_adapters: [nearby]
+    dest_adapters: [lxmf_relay]
+    source_channel: "#mesh"
+    dest_channel: "0123456789abcdef0123456789abcdef"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  bitchat_irc:
+    source_adapters: [nearby]
+    dest_adapters: [irc_bridge]
+    source_channel: "#mesh"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
+
+  lxmf_irc:
+    source_adapters: [lxmf_relay]
+    dest_adapters: [irc_bridge]
+    source_channel: "0123456789abcdef0123456789abcdef"
+    dest_channel: "#medre"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
