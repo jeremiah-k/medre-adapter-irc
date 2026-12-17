@@ -21,6 +21,7 @@ Collectable without pydle: the client import happens behind
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import pathlib
@@ -171,6 +172,30 @@ async def assert_no_leftover_tasks(*servers) -> None:
     assert not tasks, f"leftover asyncio tasks: {[task.get_name() for task in tasks]}"
 
 
+async def collect_send(task: asyncio.Future | None) -> None:
+    """Collect a background send's outcome so teardown never leaks it.
+
+    Cleanup also runs on assertion-failure paths where the body never
+    reached its own ``await task``: a still-running send is cancelled
+    first (``SendCancelled`` is a ``CancelledError`` subclass), and an
+    already-finished one is awaited so its exception is collected instead
+    of surfacing as uncollected-task noise.
+    """
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, AdapterSendError):
+        await task
+
+
+async def close_client(connection, *tasks: asyncio.Future | None) -> None:
+    """Close a fixture client on every teardown path, sends collected first."""
+    for task in tasks:
+        await collect_send(task)
+    await connection.close()
+
+
 # ---------------------------------------------------------------------------
 # Refusal before any write
 # ---------------------------------------------------------------------------
@@ -214,6 +239,7 @@ async def test_pre_write_refusal_classifies_refusal_without_post_write_ownership
         assert "post-write" not in str(closed_exc.value)
         assert client_privmsg_lines(instance) == []
     finally:
+        await close_client(connection)
         await instance.stop()
 
 
@@ -288,7 +314,7 @@ async def test_drain_fault_after_server_observation_classifies_unknown(tls_paths
             if not gate.done():
                 gate.set_result(None)
             connection._client.connection.writer = original
-            await connection.close()
+            await close_client(connection, send_task)
         await assert_no_leftover_tasks(instance)
         # Exactly one wire attempt; the fence never duplicated it.
         assert len(client_privmsg_lines(instance)) == 1
@@ -315,6 +341,7 @@ async def test_fin_after_drain_without_echo_classifies_unknown(tls_paths):
     )
     try:
         connection, _ = make_connection(instance, tls_paths)
+        send_task: asyncio.Future | None = None
         await connection.open()
         send_task = asyncio.ensure_future(
             connection.send(_outbound(CHANNEL, "in flight"))
@@ -329,6 +356,7 @@ async def test_fin_after_drain_without_echo_classifies_unknown(tls_paths):
         await connection.close()
         await assert_no_leftover_tasks(instance)
     finally:
+        await close_client(connection, send_task)
         await instance.stop()
 
 
@@ -345,6 +373,7 @@ async def test_rst_after_drain_without_echo_classifies_unknown(tls_paths):
     )
     try:
         connection, _ = make_connection(instance, tls_paths)
+        send_task: asyncio.Future | None = None
         await connection.open()
         send_task = asyncio.ensure_future(
             connection.send(_outbound(CHANNEL, "reset after write"))
@@ -359,6 +388,7 @@ async def test_rst_after_drain_without_echo_classifies_unknown(tls_paths):
         await connection.close()
         await assert_no_leftover_tasks(instance)
     finally:
+        await close_client(connection, send_task)
         await instance.stop()
 
 
@@ -375,22 +405,24 @@ async def test_echo_with_msgid_binds_the_native_id_to_the_attempt_token(
     native id is bound to this attempt, not to body equality.
     """
     connection, _ = make_connection(server, tls_paths)
-    await connection.open()
-    msgid = await connection.send(_outbound(CHANNEL, "confirmed line"))
-    assert isinstance(msgid, str) and msgid
-    sent = client_privmsg_lines(server)
-    assert len(sent) == 1
-    token = _correlation_token(sent[0])
-    echoes = [
-        line
-        for line in server.sent
-        if " PRIVMSG " in line and f"+medre={token}" in line
-    ]
-    assert len(echoes) == 1
-    wire_msgid = echoes[0].split("msgid=", 1)[1].split(";", 1)[0].split(" ", 1)[0]
-    assert msgid == wire_msgid
-    assert connection._pending_echoes == []
-    await connection.close()
+    try:
+        await connection.open()
+        msgid = await connection.send(_outbound(CHANNEL, "confirmed line"))
+        assert isinstance(msgid, str) and msgid
+        sent = client_privmsg_lines(server)
+        assert len(sent) == 1
+        token = _correlation_token(sent[0])
+        echoes = [
+            line
+            for line in server.sent
+            if " PRIVMSG " in line and f"+medre={token}" in line
+        ]
+        assert len(echoes) == 1
+        wire_msgid = echoes[0].split("msgid=", 1)[1].split(";", 1)[0].split(" ", 1)[0]
+        assert msgid == wire_msgid
+        assert connection._pending_echoes == []
+    finally:
+        await close_client(connection)
     await assert_no_leftover_tasks(server)
 
 
@@ -408,25 +440,27 @@ async def test_echo_without_msgid_confirms_handoff_and_never_invents_an_id(tls_p
     )
     try:
         connection, _ = make_connection(instance, tls_paths)
-        await connection.open()
-        first = await connection.send(_outbound(CHANNEL, "token only"))
-        assert first is None
-        sent = client_privmsg_lines(instance)
-        assert len(sent) == 1
-        token = _correlation_token(sent[0])
-        echoes = [
-            line
-            for line in instance.sent
-            if " PRIVMSG " in line and f"+medre={token}" in line
-        ]
-        assert len(echoes) == 1
-        assert "msgid=" not in echoes[0]
-        assert connection.ready is True
-        # The next attempt correlates the same way, independently.
-        second = await connection.send(_outbound(CHANNEL, "still local"))
-        assert second is None
-        assert len(client_privmsg_lines(instance)) == 2
-        await connection.close()
+        try:
+            await connection.open()
+            first = await connection.send(_outbound(CHANNEL, "token only"))
+            assert first is None
+            sent = client_privmsg_lines(instance)
+            assert len(sent) == 1
+            token = _correlation_token(sent[0])
+            echoes = [
+                line
+                for line in instance.sent
+                if " PRIVMSG " in line and f"+medre={token}" in line
+            ]
+            assert len(echoes) == 1
+            assert "msgid=" not in echoes[0]
+            assert connection.ready is True
+            # The next attempt correlates the same way, independently.
+            second = await connection.send(_outbound(CHANNEL, "still local"))
+            assert second is None
+            assert len(client_privmsg_lines(instance)) == 2
+        finally:
+            await close_client(connection)
         await assert_no_leftover_tasks(instance)
     finally:
         await instance.stop()
@@ -446,16 +480,18 @@ async def test_absent_echo_stays_uncertain_and_never_becomes_rejection(tls_paths
     )
     try:
         connection, _ = make_connection(instance, tls_paths, echo_window_seconds=0.3)
-        await connection.open()
-        started = asyncio.get_running_loop().time()
-        result = await connection.send(_outbound(CHANNEL, "unconfirmed"))
-        elapsed = asyncio.get_running_loop().time() - started
-        assert result is None
-        assert elapsed >= 0.3
-        assert len(client_privmsg_lines(instance)) == 1
-        assert connection.ready is True
-        assert connection.failed is False
-        await connection.close()
+        try:
+            await connection.open()
+            started = asyncio.get_running_loop().time()
+            result = await connection.send(_outbound(CHANNEL, "unconfirmed"))
+            elapsed = asyncio.get_running_loop().time() - started
+            assert result is None
+            assert elapsed >= 0.3
+            assert len(client_privmsg_lines(instance)) == 1
+            assert connection.ready is True
+            assert connection.failed is False
+        finally:
+            await close_client(connection)
         await assert_no_leftover_tasks(instance)
     finally:
         await instance.stop()
@@ -494,7 +530,7 @@ async def test_cancellation_before_write_is_not_a_post_write_outcome(server, tls
         assert isinstance(follow_up, str) and follow_up
     finally:
         gate.release()
-        await connection.close()
+        await close_client(connection, send_task)
     await assert_no_leftover_tasks(server)
 
 
@@ -530,7 +566,7 @@ async def test_cancellation_after_write_preserves_the_echoborne_msgid(
         if not gate.done():
             gate.set_result(None)
         connection._client.connection.writer = original
-        await connection.close()
+        await close_client(connection, send_task)
     await assert_no_leftover_tasks(server)
 
 
@@ -582,7 +618,7 @@ async def test_cancellation_after_write_and_a_late_echo_cannot_flip_the_outcome(
             if not gate.done():
                 gate.set_result(None)
             connection._client.connection.writer = original
-            await connection.close()
+            await close_client(connection, send_task)
         await assert_no_leftover_tasks(instance)
     finally:
         await instance.stop()
@@ -751,6 +787,7 @@ async def test_cancelled_delivery_reports_local_transport_evidence(tls_paths):
                 if not gate.done():
                     gate.set_result(None)
                 built.session()._connection._client.connection.writer = original
+                await collect_send(delivery)
             # Exactly one wire attempt: the cancelled write was never retried.
             assert len(client_privmsg_lines(instance)) == 1
         finally:
@@ -805,6 +842,7 @@ async def test_cancelled_delivery_reports_the_echoborne_native_id(tls_paths):
                 if not gate.done():
                     gate.set_result(None)
                 built.session()._connection._client.connection.writer = original
+                await collect_send(delivery)
         finally:
             await built.adapter.stop(5.0)
     finally:
@@ -844,6 +882,7 @@ async def test_cancelled_delivery_before_the_write_reports_no_checkpoint(tls_pat
                 assert client._pending_echoes == []
             finally:
                 gate.release()
+                await collect_send(delivery)
             # The cancelled attempt left the adapter fully serviceable.
             result = await asyncio.wait_for(
                 built.adapter.deliver(_rendered("after the cancel", _provenance())),
