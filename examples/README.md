@@ -32,7 +32,7 @@ Start from a two-adapter pairing that matches the transport on the other
 end, or from a multi-adapter file when one runtime serves several
 conversations at once.
 
-### Mesh and off-grid transports
+## Mesh and off-grid transports
 
 | Example                                    | Adapters         | Purpose                                               |
 | ------------------------------------------ | ---------------- | ----------------------------------------------------- |
@@ -41,14 +41,14 @@ conversations at once.
 | [bitchat-irc.yaml](bitchat-irc.yaml)       | Bitchat + IRC    | Carry a Bitchat room into an IRC channel.             |
 | [lxmf-irc.yaml](lxmf-irc.yaml)             | LXMF + IRC       | Carry an LXMF destination into an IRC channel.        |
 
-### Privacy-focused chat transports
+## Privacy-focused chat transports
 
 | Example                            | Adapters     | Purpose                                                    |
 | ---------------------------------- | ------------ | ---------------------------------------------------------- |
 | [matrix-irc.yaml](matrix-irc.yaml) | Matrix + IRC | Pair a Matrix room with an IRC channel (unencrypted room). |
 | [irc-xmpp.yaml](irc-xmpp.yaml)     | IRC + XMPP   | Pair an IRC channel with an XMPP conference room.          |
 
-### Multi-adapter reference configurations
+## Multi-adapter reference configurations
 
 | Example                                                                                    | Adapters                                       | Purpose                                                      |
 | ------------------------------------------------------------------------------------------ | ---------------------------------------------- | ------------------------------------------------------------ |
