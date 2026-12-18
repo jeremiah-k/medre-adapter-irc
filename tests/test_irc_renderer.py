@@ -228,6 +228,67 @@ async def test_relation_context_rides_the_rendered_line(renderer, render_context
     assert result.fallback_applied == "relation_thread"
 
 
+@pytest.mark.parametrize(
+    ("strategy", "expected_fallback"),
+    [("direct", "relation_reply"), ("fallback_text", "strategy_fallback_text")],
+)
+async def test_reply_relation_renders_inline_within_budget(
+    renderer, render_context, strategy, expected_fallback
+):
+    """A reply degrades to inline context on one prefixed, budgeted line.
+
+    Core plans a reply-bearing event with either delivery strategy against
+    the fallback declaration; both paths keep the relay prefix, the
+    readable reply context, and the body inside one wire line.
+    """
+    event = replace_event(
+        message(),
+        relations=(
+            EventRelation(
+                relation_type="reply",
+                target_event_id="earlier",
+                target_native_ref=None,
+                key=None,
+                fallback_text="Earlier message",
+            ),
+        ),
+    )
+    result = await render(renderer, render_context(delivery_strategy=strategy), event)
+    text = result.payload["text"]
+    assert text.startswith("[MA] River: ")
+    assert "[replying to: Earlier message]" in text
+    assert text.endswith("Hello from Matrix")
+    assert len(text.encode("utf-8")) <= result.metadata["max_text_bytes"]
+    assert result.fallback_applied == expected_fallback
+    if strategy == "fallback_text":
+        assert result.metadata["strategy_relation_type"] == "reply"
+
+
+async def test_reply_context_shares_the_byte_budget(renderer, config, render_context):
+    """Prefix, reply context, and body truncate together inside the budget."""
+    event = replace_event(
+        message(text="x" * 500),
+        relations=(
+            EventRelation(
+                relation_type="reply",
+                target_event_id="earlier",
+                target_native_ref=None,
+                key=None,
+                fallback_text="Earlier message",
+            ),
+        ),
+    )
+    renderer._configs[TARGET] = replace(config, max_text_bytes=80)
+    result = await render(
+        renderer, render_context(delivery_strategy="fallback_text"), event
+    )
+    text = result.payload["text"]
+    assert text.startswith("[MA] River: ")
+    assert "[replying to: Earlier message]" in text
+    assert len(text.encode("utf-8")) == 80
+    assert result.truncated
+
+
 def test_config_relay_prefix_default_selects_composed_attribution(config):
     assert config.validate().relay_prefix is None
     assert config.origin_label == ""

@@ -9,7 +9,11 @@ from .config import MAX_TEXT_BYTES_DEFAULT
 
 VERSION = version("medre-adapter-irc")
 CAPABILITIES = AdapterCapabilities(
-    replies="unsupported",
+    # No ratified relayable reply surface on IRC: core plans reply-bearing
+    # events as ``fallback_text`` so the renderer degrades them to inline
+    # context on the relayed line. Negotiated IRCv3 wire mapping stays a
+    # separate, unimplemented surface.
+    replies="fallback",
     reactions="unsupported",
     edits="unsupported",
     deletes="unsupported",

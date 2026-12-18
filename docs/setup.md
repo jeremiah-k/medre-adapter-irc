@@ -193,6 +193,11 @@ refuses every configured channel.
 Text in configured channels is supported in both directions; the bridge never
 relays its own lines back, and private messages, attachments, CTCP (including
 `ACTION`), edits, reactions, and history catch-up stay outside this release.
+A reply to a message from another transport degrades to inline text: the
+relayed line carries an `[replying to: …]` context marker before the body,
+inside the same byte budget; reactions, edits, deletes, and threads stay
+unsupported.
+
 One outbound delivery is one paced `PRIVMSG` wire line.
 
 A server echo that carries the write's correlation tag and a `msgid` confirms

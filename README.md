@@ -33,6 +33,10 @@ template for this adapter.
   delivery: an outbound body is truncated, with its relay attribution prefix,
   to the adapter's byte budget inside the IRC line limit — the adapter never
   splits a delivery across lines.
+- A reply to a message from another transport degrades to inline text: the
+  relayed line carries an `[replying to: …]` context marker before the body,
+  inside the same byte budget.
+- Reactions, edits, deletes, and threads stay unsupported.
 - TLS on every connection.
 - Authentication by SASL PLAIN (username and password) or SASL EXTERNAL
   (client certificate).
