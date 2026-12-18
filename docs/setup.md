@@ -195,8 +195,9 @@ relays its own lines back, and private messages, attachments, CTCP (including
 `ACTION`), edits, reactions, and history catch-up stay outside this release.
 A reply to a message from another transport degrades to inline text: the
 relayed line carries an `[replying to: …]` context marker before the body,
-inside the same byte budget; reactions, edits, deletes, and threads stay
-unsupported.
+inside the same byte budget — the quote yields bytes before truncation so
+the body keeps a slice of the budget, stepping aside when it cannot share;
+reactions, edits, deletes, and threads stay unsupported.
 
 One outbound delivery is one paced `PRIVMSG` wire line.
 

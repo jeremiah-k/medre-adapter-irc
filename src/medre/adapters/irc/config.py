@@ -23,6 +23,10 @@ SASL_MECHANISMS = ("PLAIN", "EXTERNAL")
 # channel. The client also checks the actual encoded wire form before sending.
 TEXT_BYTES_LIMIT = 440
 MAX_TEXT_BYTES_DEFAULT = 400
+# A degraded reply always leaves a body slice of at least this many bytes
+# on the wire line: the quote yields bytes before truncation, and steps
+# aside when even a minimal quote cannot share the budget with the slice.
+REPLY_BODY_RESERVE_BYTES = 20
 
 
 def parse_address(value: object) -> str:
