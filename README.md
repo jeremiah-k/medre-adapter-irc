@@ -36,14 +36,17 @@ template for this adapter.
 - TLS on every connection.
 - Authentication by SASL PLAIN (username and password) or SASL EXTERNAL
   (client certificate).
-- The bridge asks for and uses the `sasl`, `message-tags`, `echo-message`,
-  `server-time`, `account-tag`, `multi-prefix`, `extended-join` and
-  `cap-notify` capabilities (all optional except `sasl`: a server that offers
-  fewer of them still works, with fewer decoded message facts).
-- pydle's stock feature mixins additionally request `account-notify`,
-  `away-notify`, `chghost`, `invite-notify` and `userhost-in-names` whenever
-  the server advertises them; relaying does not depend on those five.
-- ergo 2.7.0 ACKed all thirteen.
+
+| Capability                                                                                                                  | Required?                  | If the server offers fewer                                                       |
+| --------------------------------------------------------------------------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------- |
+| The bridge asks for and uses the `sasl`                                                                                     |                            |                                                                                  |
+| `message-tags`, `echo-message`, `server-time`, `account-tag`, `multi-prefix`, `extended-join` and `cap-notify` capabilities | all optional except `sasl` | a server that offers fewer of them still works, with fewer decoded message facts |
+
+pydle's stock feature mixins additionally request `account-notify`,
+`away-notify`, `chghost`, `invite-notify` and `userhost-in-names` whenever
+the server advertises them; relaying does not depend on those five. ergo
+2.7.0 ACKed all thirteen.
+
 - The bridge never relays its own lines back, and prefers the server
   timestamp.
 - A server-time tag that is missing, unparsable or naive falls back to the
