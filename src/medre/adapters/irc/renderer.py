@@ -35,11 +35,12 @@ from medre.core.rendering.renderer import (
 from medre.core.rendering.text import TextRenderer
 from medre.core.rendering.text_helpers import (
     extract_event_text,
+    extract_message_body,
     truncate_text,
     truncate_text_bytes,
 )
 
-from .config import TEXT_BYTES_LIMIT, parse_address
+from .config import REPLY_BODY_RESERVE_BYTES, TEXT_BYTES_LIMIT, parse_address
 
 if TYPE_CHECKING:
     from .config import IrcConfig
@@ -53,6 +54,57 @@ def _one_line(text: str) -> str:
         .replace("\r", " ")
         .replace("\n", " ")
         .replace("\x00", "")
+    )
+
+
+_REPLY_QUOTE_OPEN = "[replying to: "
+_REPLY_QUOTE_TAIL = "…]"
+
+
+def _cap_reply_quote(
+    text: str, rendered_prefix: str, budget: int, event: CanonicalEvent
+) -> str:
+    """Cap a reply quote so truncation keeps a slice of the authored body.
+
+    A quote composes from source-provided display strings and can grow past
+    what the byte budget leaves for the body; byte truncation would then
+    keep the quote and drop the body entirely, while the composed remainder
+    after the relay prefix stays nonempty. The quote shortens (ellipsis
+    marked, closing bracket kept) until a minimum body slice fits after it,
+    and steps aside when even a minimal quote cannot share the budget.
+    """
+    relations = event.relations
+    if not relations or relations[0].relation_type != "reply":
+        return text
+    body = _one_line(extract_message_body(event))
+    if not body.strip():
+        return text  # quote-only composition: no body to starve
+    body_region = " " + body
+    if not text.endswith(body_region):
+        return text  # the composed shape drifted from the shared extractor
+    start = len(rendered_prefix)
+    quote = text[start : len(text) - len(body_region)]
+    if not quote.startswith(_REPLY_QUOTE_OPEN) or not quote.endswith("]"):
+        return text
+    available = budget - len(rendered_prefix.encode("utf-8"))
+    if available <= 0:
+        return text  # the truncation guard refuses this render outright
+    reserve = min(len(body_region.encode("utf-8")), REPLY_BODY_RESERVE_BYTES)
+    if len(quote.encode("utf-8")) + reserve <= available:
+        return text
+    open_bytes = len(_REPLY_QUOTE_OPEN.encode("utf-8"))
+    tail_bytes = len(_REPLY_QUOTE_TAIL.encode("utf-8"))
+    interior_budget = available - reserve - open_bytes - tail_bytes
+    if interior_budget < 0:
+        return text[:start] + body_region[1:]  # drop the composing separator
+    interior = quote[open_bytes:-1]
+    capped_interior = truncate_text_bytes(interior, interior_budget)[0]
+    return (
+        text[:start]
+        + _REPLY_QUOTE_OPEN
+        + capped_interior
+        + _REPLY_QUOTE_TAIL
+        + body_region
     )
 
 
@@ -183,6 +235,8 @@ class IrcRenderer:
             ):
                 rendered_prefix = ""
             text = rendered_prefix + text
+
+        text = _cap_reply_quote(text, rendered_prefix, budget, event)
 
         original_length = len(text)
         text, truncated_chars = truncate_text(text, max_text_chars=None)
