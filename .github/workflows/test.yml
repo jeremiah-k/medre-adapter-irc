@@ -87,24 +87,19 @@ jobs:
         run: uv sync --project .core --locked --extra dev
       - name: Install SDK-free provider
         if: matrix.mode == 'fake'
-        run: uv pip install --python .core/.venv/bin/python --no-deps -e .
-      - name: Install provider and pinned native SDK
+        run: uv pip install --python .core/.venv/bin/python --no-deps .
+      - name: Install the adapter wheel and SDK with the selected core
         if: matrix.mode == 'sdk'
         run: |
           uv export --project .core --locked --extra dev --no-emit-project --no-hashes --output-file .core/sdk-constraints.txt
-          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt "pydle[sasl]==1.2.0"
-          uv pip install --python .core/.venv/bin/python --no-deps -e .
+          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt -e .core .
+          uv pip check --python .core/.venv/bin/python
       - name: Check SDK-free discovery and configuration
         if: matrix.mode == 'fake'
         run: .core/.venv/bin/python -m pytest -m "not sdk"
       - name: Test the pinned SDK boundary
         if: matrix.mode == 'sdk'
         run: |
-          # The consistency check assumes the checked-out core satisfies the
-          # adapter floor; only an explicit candidate dispatch promises that.
-          if ${{ inputs.core_ref != '' }}; then
-            uv pip check --python .core/.venv/bin/python
-          fi
           openssl version
           .core/.venv/bin/python -c 'import pydle, puresasl'
           .core/.venv/bin/python -m pytest -m sdk
