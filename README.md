@@ -1,8 +1,8 @@
 # MEDRE IRC adapter
 
-Bridge plain-text messages between selected IRC channels and other MEDRE
-adapters. The adapter connects over TLS with SASL and joins exactly the
-channels named in its allowed list.
+Bridge plain-text messages between selected IRC channels and other
+[MEDRE](https://github.com/jeremiah-k/medre) adapters. The adapter connects
+over TLS with SASL and joins exactly the channels named in its allowed list.
 
 ## Install
 
