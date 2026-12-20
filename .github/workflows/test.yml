@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      core_ref: # checkov:skip=CKV_GHA_7:manual qualification pin; only collaborators with write access can trigger workflow_dispatch
+        description: MEDRE revision (defaults to MEDRE_CORE_REF variable or main)
+        type: string
 
 permissions:
   contents: read
@@ -26,43 +31,96 @@ jobs:
           .trunk/trunk check --all --no-fix --ci
           git show --format= --check HEAD
 
-  test:
+  core-plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.snapshot.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jeremiah-k/medre
+          ref: ${{ inputs.core_ref || vars.MEDRE_CORE_REF || 'main' }}
+          path: .core
+          persist-credentials: false
+      - name: Snapshot core revision
+        id: snapshot
+        run: |
+          core_sha=$(git -C .core rev-parse --verify 'HEAD^{commit}')
+          [[ "$core_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$core_sha" >> "$GITHUB_OUTPUT"
+          echo "Resolved MEDRE core: $core_sha" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: core-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        mode: [fake, sdk]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: jeremiah-k/medre
+          ref: ${{ needs.core-plan.outputs.sha }}
+          path: .core
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: .core/.tool-versions
           python-version: ${{ matrix.python }}
-          allow-prereleases: true
-      - name: Install the wheel without the SDK
+          enable-cache: true
+          cache-dependency-glob: |
+            .core/uv.lock
+            pyproject.toml
+      - name: Record the qualified revision pair
         run: |
-          python -m pip wheel --no-deps --wheel-dir dist .
-          python -m pip install "medre==0.3.2" "pytest==9.2.0" "pytest-asyncio==1.5.0" "pytest-timeout==2.4.0"
-          python -m pip install --no-deps dist/*.whl
+          core_sha=$(git -C .core rev-parse HEAD)
+          adapter_sha=$(git rev-parse HEAD)
+          echo "Core: ${core_sha}; adapter: ${adapter_sha}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install locked core test environment
+        run: uv sync --project .core --locked --extra dev
+      - name: Install SDK-free provider
+        if: matrix.mode == 'fake'
+        run: uv pip install --python .core/.venv/bin/python --no-deps -e .
+      - name: Install provider and pinned native SDK
+        if: matrix.mode == 'sdk'
+        run: |
+          uv export --project .core --locked --extra dev --no-emit-project --no-hashes --output-file .core/sdk-constraints.txt
+          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt "pydle[sasl]==1.2.0"
+          uv pip install --python .core/.venv/bin/python --no-deps -e .
       - name: Check SDK-free discovery and configuration
-        run: python -m pytest -m "not sdk"
+        if: matrix.mode == 'fake'
+        run: .core/.venv/bin/python -m pytest -m "not sdk"
       - name: Test the pinned SDK boundary
+        if: matrix.mode == 'sdk'
         run: |
-          python -m pip install "pydle[sasl]==1.2.0" dist/*.whl
-          python -m pip check
+          # The consistency check assumes the checked-out core satisfies the
+          # adapter floor; only an explicit candidate dispatch promises that.
+          if ${{ inputs.core_ref != '' }}; then
+            uv pip check --python .core/.venv/bin/python
+          fi
           openssl version
-          python -c 'import pydle, puresasl'
-          python -m pytest -m sdk
+          .core/.venv/bin/python -c 'import pydle, puresasl'
+          .core/.venv/bin/python -m pytest -m sdk
       - name: Qualify released-core routes and example configuration
-        if: matrix.python == '3.13'
+        if: matrix.mode == 'sdk' && matrix.python == '3.13'
         run: |
-          python -m pip install "medre==0.3.2" "medre-adapter-matrix==0.3.0"
-          python -m pip check
+          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt "medre-adapter-matrix==0.3.0"
+          # The consistency check assumes the checked-out core satisfies the
+          # adapter floor; only an explicit candidate dispatch promises that.
+          if ${{ inputs.core_ref != '' }}; then
+            uv pip check --python .core/.venv/bin/python
+          fi
+          export PATH="$PWD/.core/.venv/bin:$PATH"
           IRC_ROUTE_LANE_REQUIRED=1 python -m pytest tests/test_irc_runtime_route.py
           export MEDRE_HOME="$RUNNER_TEMP/irc-example"
-          # The example carries no Matrix token: released core 0.3.2 fills an
+          # The example carries no Matrix token: the selected core fills an
           # empty access_token from the sidecar
           # $XDG_CONFIG_HOME/medre/credentials/matrix.json during validation
           # (before environment overrides apply). Point XDG_CONFIG_HOME at a
