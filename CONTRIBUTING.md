@@ -39,7 +39,7 @@ openssl version
 python -m pytest -m sdk
 ```
 
-On Python 3.13, additionally install `medre-adapter-matrix==0.3.0` with
+On Python 3.13, additionally install `medre-adapter-matrix==0.3.5` with
 `medre==0.3.2`, set `IRC_ROUTE_LANE_REQUIRED=1` for the pytest command
 only, and run `python -m pytest tests/test_irc_runtime_route.py`. This
 exercises both route legs and SQLite restart admission. Check the example
