@@ -111,12 +111,10 @@ jobs:
       - name: Qualify released-core routes and example configuration
         if: matrix.mode == 'sdk' && matrix.python == '3.13'
         run: |
-          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt "medre-adapter-matrix==0.3.0"
-          # The consistency check assumes the checked-out core satisfies the
-          # adapter floor; only an explicit candidate dispatch promises that.
-          if ${{ inputs.core_ref != '' }}; then
-            uv pip check --python .core/.venv/bin/python
-          fi
+          # Require the selected checkout during resolution, not a replacement
+          # core wheel chosen to satisfy the Matrix adapter.
+          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt -e .core "medre-adapter-matrix==0.3.5"
+          uv pip check --python .core/.venv/bin/python
           export PATH="$PWD/.core/.venv/bin:$PATH"
           IRC_ROUTE_LANE_REQUIRED=1 python -m pytest tests/test_irc_runtime_route.py
           export MEDRE_HOME="$RUNNER_TEMP/irc-example"
