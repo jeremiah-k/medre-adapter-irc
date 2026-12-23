@@ -42,10 +42,9 @@ template for this adapter.
 - Authentication by SASL PLAIN (username and password) or SASL EXTERNAL
   (client certificate).
 
-| Capability                                                                                                                  | Required?                  | If the server offers fewer                                                       |
-| --------------------------------------------------------------------------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------- |
-| The bridge asks for and uses the `sasl`                                                                                     |                            |                                                                                  |
-| `message-tags`, `echo-message`, `server-time`, `account-tag`, `multi-prefix`, `extended-join` and `cap-notify` capabilities | all optional except `sasl` | a server that offers fewer of them still works, with fewer decoded message facts |
+| Capability                                                                                                                                          | Required?                  | If the server offers fewer                                                       |
+| --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------- |
+| The bridge asks for and uses `sasl`, `message-tags`, `echo-message`, `server-time`, `account-tag`, `multi-prefix`, `extended-join` and `cap-notify` | all optional except `sasl` | a server that offers fewer of them still works, with fewer decoded message facts |
 
 pydle's stock feature mixins additionally request `account-notify`,
 `away-notify`, `chghost`, `invite-notify` and `userhost-in-names` whenever
