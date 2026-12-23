@@ -15,10 +15,12 @@ adapters:
   irc:
     irc_bridge:
       server: "irc.example.org"
+      port: 6697
       channels:
         - "#medre"
       nickname: "medre-bridge"
       sasl_username: "bridge-account"
+      origin_label: IRC
 
 routes:
   matrix_irc:
